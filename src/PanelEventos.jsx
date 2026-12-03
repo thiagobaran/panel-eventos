@@ -7,7 +7,7 @@ import {
   Download, Upload, WifiOff, RefreshCw, Paperclip, Receipt, Eye, EyeOff,
   LogOut, KeyRound, UserCog, ShieldCheck, Lock, Bell, CheckCircle,
   BarChart2, ChevronRight, MessageSquare, Send, Printer, Copy, Sparkles,
-  Grid3x3, CalendarCheck,
+  Grid3x3, CalendarCheck, Plane,
 } from "lucide-react";
 import { listEventos, upsertEvento, deleteEvento, subscribeEventos } from "./lib/eventosApi";
 import { listPersonas, upsertPersona, deletePersona, subscribePersonas } from "./lib/personasApi";
@@ -23,6 +23,10 @@ import {
 import {
   listAsistenciasRango, upsertAsistencia, deleteAsistencia, subscribeAsistencias,
 } from "./lib/asistenciasApi";
+import {
+  listVacaciones, upsertVacacion, deleteVacacion, subscribeVacaciones,
+  listIncompatibles, upsertIncompatible, deleteIncompatible, subscribeIncompatibles,
+} from "./lib/vacacionesApi";
 import { subirArchivo, urlArchivo, borrarArchivo } from "./lib/storageApi";
 import { consultarAsistente } from "./lib/asistenteApi";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
@@ -251,6 +255,72 @@ const filtrarPersonasPorSectorCat = (personas, filtroSectorId, filtroCatId) => {
   }
   return out;
 };
+
+/* ---------- Vacaciones: reglas de carga ---------- */
+// Cuántas personas de un mismo sector tienen que quedar trabajando cada día.
+const MIN_TRABAJANDO_POR_SECTOR = 2;
+const isoLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const diasEntre = (desde, hasta) => {
+  const out = [];
+  const d = new Date(desde + "T12:00:00");
+  const fin = new Date(hasta + "T12:00:00");
+  while (d <= fin) { out.push(isoLocal(d)); d.setDate(d.getDate() + 1); }
+  return out;
+};
+const rangosSeSolapan = (a, b) => a.desde <= b.hasta && b.desde <= a.hasta;
+// ["2026-08-10","2026-08-11","2026-08-14"] -> ["10/08/2026 al 11/08/2026", "14/08/2026"]
+const agruparTramos = (dias) => {
+  const orden = [...new Set(dias)].sort();
+  const tramos = [];
+  for (const dia of orden) {
+    const ult = tramos[tramos.length - 1];
+    const sig = ult && isoLocal(new Date(new Date(ult.hasta + "T12:00:00").getTime() + 86400000));
+    if (ult && sig === dia) ult.hasta = dia;
+    else tramos.push({ desde: dia, hasta: dia });
+  }
+  return tramos.map((t) => t.desde === t.hasta ? fmtFecha(t.desde) : `${fmtFecha(t.desde)} al ${fmtFecha(t.hasta)}`);
+};
+// Devuelve los motivos por los que no se puede cargar una vacación (vacío = OK):
+// fechas inválidas, superposición con otra vacación de la misma persona, choque con
+// alguien marcado como incompatible, o el sector quedando por debajo del mínimo.
+function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores }) {
+  if (!nueva.personaId) return ["Elegí una persona."];
+  if (!nueva.desde || !nueva.hasta) return ["Completá las fechas desde y hasta."];
+  if (nueva.desde > nueva.hasta) return ["La fecha \"desde\" es posterior a \"hasta\"."];
+  const errores = [];
+  const otras = vacaciones.filter((v) => v.id !== nueva.id);
+  const nombre = (id) => personas.find((p) => p.id === id)?.nombre || "?";
+
+  if (otras.some((v) => v.personaId === nueva.personaId && rangosSeSolapan(v, nueva))) {
+    errores.push("Esta persona ya tiene vacaciones cargadas en parte de esas fechas.");
+  }
+
+  const parejas = new Set(incompatibles
+    .filter((x) => x.personaA === nueva.personaId || x.personaB === nueva.personaId)
+    .map((x) => (x.personaA === nueva.personaId ? x.personaB : x.personaA)));
+  for (const otraId of parejas) {
+    const dias = otras
+      .filter((v) => v.personaId === otraId && rangosSeSolapan(v, nueva))
+      .flatMap((v) => diasEntre(v.desde > nueva.desde ? v.desde : nueva.desde, v.hasta < nueva.hasta ? v.hasta : nueva.hasta));
+    if (dias.length) errores.push(`No puede coincidir con ${nombre(otraId)} (roles parecidos): ${agruparTramos(dias).join(", ")}.`);
+  }
+
+  const persona = personas.find((p) => p.id === nueva.personaId);
+  if (persona?.sectorId) {
+    const delSector = personas.filter((p) => p.sectorId === persona.sectorId && p.activo !== false);
+    const ids = new Set(delSector.map((p) => p.id));
+    const vacSector = [...otras, nueva].filter((v) => ids.has(v.personaId));
+    const diasCortos = diasEntre(nueva.desde, nueva.hasta).filter((dia) => {
+      const ausentes = new Set(vacSector.filter((v) => v.desde <= dia && dia <= v.hasta).map((v) => v.personaId));
+      return delSector.length - ausentes.size < MIN_TRABAJANDO_POR_SECTOR;
+    });
+    if (diasCortos.length) {
+      const sector = sectores.find((s) => s.id === persona.sectorId)?.nombre || "el sector";
+      errores.push(`${sector} quedaría con menos de ${MIN_TRABAJANDO_POR_SECTOR} personas trabajando: ${agruparTramos(diasCortos).join(", ")}.`);
+    }
+  }
+  return errores;
+}
 
 const nuevoEvento = () => ({
   id: crypto.randomUUID(),
@@ -1340,6 +1410,7 @@ export default function PanelEventos() {
             <>
               <Tab active={vista === "personal"} onClick={() => setVista("personal")} icon={<Users size={15} />}>Personal</Tab>
               <Tab active={vista === "asistencia"} onClick={() => setVista("asistencia")} icon={<CalendarCheck size={15} />}>Asistencia</Tab>
+              <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
             </>
           )}
           {p.usuarios && (
@@ -1456,7 +1527,7 @@ export default function PanelEventos() {
           <div style={{ color: C.dim }} className="font-mono text-sm py-20 text-center">cargando…</div>
         ) : p.soloLed && !LED_VISTAS.includes(vista) ? (
           <ResumenLed eventosLed={eventosLed} onVer={(id) => { setVerIdLed(id); setVista("detalle-led"); }} />
-        ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" ? (
+        ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" && vista !== "vacaciones" ? (
           <Personal
             personas={personas}
             categorias={categoriasPersonal}
@@ -1597,6 +1668,8 @@ export default function PanelEventos() {
           />
         ) : vista === "asistencia" && !p.soloLed ? (
           <AsistenciaModulo personas={personas} sectores={sectoresPersonal} perms={p} />
+        ) : vista === "vacaciones" && !p.soloLed ? (
+          <VacacionesModulo personas={personas} sectores={sectoresPersonal} perms={p} />
         ) : vista === "clientes" && p.clientes ? (
           <ClientesSection
             clientes={clientes}
@@ -5935,6 +6008,316 @@ function AsistenciaModulo({ personas, sectores, perms }) {
           }}
         />
       )}
+    </div>
+  );
+}
+
+/* ====================== VACACIONES ====================== */
+function VacacionesModulo({ personas, sectores, perms }) {
+  const editable = !!perms?.vacacionesEditar;
+  const hoy = new Date();
+  const hoyISO = isoLocal(hoy);
+  const [vacaciones, setVacaciones] = useState([]);
+  const [incompatibles, setIncompatibles] = useState([]);
+  const [cargando, setCargando] = useState(true);
+  const [form, setForm] = useState({ personaId: "", desde: "", hasta: "", nota: "" });
+  const [guardando, setGuardando] = useState(false);
+  const [par, setPar] = useState({ a: "", b: "" });
+  const [filtroSectorId, setFiltroSectorId] = useState("");
+  const [verPasadas, setVerPasadas] = useState(false);
+  const [anio, setAnio] = useState(hoy.getFullYear());
+  const [mes, setMes] = useState(hoy.getMonth());
+
+  const cargar = async () => {
+    try {
+      const [v, i] = await Promise.all([listVacaciones(), listIncompatibles()]);
+      setVacaciones(v); setIncompatibles(i);
+    } catch (e) { console.error(e); }
+    setCargando(false);
+  };
+  useEffect(() => {
+    const recargar = async () => {
+      try {
+        const [v, i] = await Promise.all([listVacaciones(), listIncompatibles()]);
+        setVacaciones(v); setIncompatibles(i);
+      } catch (e) { console.error(e); }
+      setCargando(false);
+    };
+    (async () => { await recargar(); })();
+    const u1 = subscribeVacaciones(recargar);
+    const u2 = subscribeIncompatibles(recargar);
+    return () => { u1(); u2(); };
+  }, []);
+
+  const activas = useMemo(() => personas.filter((p) => p.activo !== false), [personas]);
+  const personasFiltradas = filtrarPersonasPorSectorCat(activas, filtroSectorId, "");
+  const nombre = (id) => personas.find((p) => p.id === id)?.nombre || "?";
+  const sectorDe = (id) => personas.find((p) => p.id === id)?.sectorId || "";
+  const nombreSector = (id) => sectores.find((s) => s.id === id)?.nombre || "Sin sector";
+
+  const ctx = { vacaciones, personas, incompatibles, sectores };
+  const formCompleto = form.personaId && form.desde && form.hasta;
+  const problemas = formCompleto ? validarVacacion(form, ctx) : [];
+
+  const agregar = async () => {
+    if (!formCompleto || problemas.length) return;
+    setGuardando(true);
+    try {
+      await upsertVacacion(form);
+      setForm({ personaId: "", desde: "", hasta: "", nota: "" });
+      await cargar();
+    } catch (e) { alert("No se pudo guardar: " + e.message); }
+    setGuardando(false);
+  };
+  const borrar = async (v) => {
+    if (!confirm(`¿Borrar las vacaciones de ${nombre(v.personaId)} (${fmtFecha(v.desde)} al ${fmtFecha(v.hasta)})?`)) return;
+    await deleteVacacion(v.id);
+    await cargar();
+  };
+
+  const agregarPar = async () => {
+    if (!par.a || !par.b) return;
+    if (par.a === par.b) { alert("Elegí dos personas distintas."); return; }
+    if (incompatibles.some((x) => (x.personaA === par.a && x.personaB === par.b) || (x.personaA === par.b && x.personaB === par.a))) {
+      alert("Ese par ya está cargado."); return;
+    }
+    await upsertIncompatible({ personaA: par.a, personaB: par.b });
+    setPar({ a: "", b: "" });
+    await cargar();
+  };
+  const borrarPar = async (x) => {
+    if (!confirm(`¿Quitar la restricción entre ${nombre(x.personaA)} y ${nombre(x.personaB)}?`)) return;
+    await deleteIncompatible(x.id);
+    await cargar();
+  };
+  // Días en que un par incompatible ya coincide (cargado antes de la regla).
+  const choquePar = (x) => vacaciones
+    .filter((a) => a.personaId === x.personaA)
+    .flatMap((a) => vacaciones
+      .filter((b) => b.personaId === x.personaB && rangosSeSolapan(a, b))
+      .flatMap((b) => diasEntre(a.desde > b.desde ? a.desde : b.desde, a.hasta < b.hasta ? a.hasta : b.hasta)));
+
+  // Sectores donde la regla de mínimo hace imposible que alguien se vaya.
+  const sectoresSinMargen = sectores.filter((s) => {
+    const n = activas.filter((p) => p.sectorId === s.id).length;
+    return n > 0 && n <= MIN_TRABAJANDO_POR_SECTOR;
+  });
+
+  const enSector = (v) => !filtroSectorId || (filtroSectorId === "__sin" ? !sectorDe(v.personaId) : sectorDe(v.personaId) === filtroSectorId);
+  const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && enSector(v)).sort((a, b) => a.desde.localeCompare(b.desde));
+  const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && enSector(v)).sort((a, b) => b.desde.localeCompare(a.desde));
+
+  // Grilla del mes: personas con vacaciones en el mes, agrupadas por sector, más una
+  // fila por sector con cuántos quedan trabajando cada día.
+  const diasMes = diasEntre(isoLocal(new Date(anio, mes, 1)), isoLocal(new Date(anio, mes + 1, 0)));
+  const mesRango = { desde: diasMes[0], hasta: diasMes[diasMes.length - 1] };
+  const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && enSector(v));
+  const gruposMes = [...new Set(vacMes.map((v) => sectorDe(v.personaId)))].map((sid) => ({
+    sectorId: sid,
+    personaIds: [...new Set(vacMes.filter((v) => sectorDe(v.personaId) === sid).map((v) => v.personaId))]
+      .sort((a, b) => nombre(a).localeCompare(nombre(b))),
+  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)));
+  const estaDeVacaciones = (personaId, dia) => vacaciones.some((v) => v.personaId === personaId && v.desde <= dia && dia <= v.hasta);
+  const trabajando = (sectorId, dia) => activas.filter((p) => p.sectorId === sectorId && !estaDeVacaciones(p.id, dia)).length;
+  const irMes = (delta) => {
+    let m = mes + delta, a = anio;
+    if (m < 0) { m = 11; a--; }
+    if (m > 11) { m = 0; a++; }
+    setMes(m); setAnio(a);
+  };
+
+  const filaVacacion = (v) => {
+    const dias = diasEntre(v.desde, v.hasta).length;
+    return (
+      <div key={v.id} className="flex items-center gap-3 px-3 py-2 rounded-lg" style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
+        <div className="flex-1 min-w-0">
+          <div className="text-sm font-medium truncate">{nombre(v.personaId)}</div>
+          <div className="text-[11px]" style={{ color: C.dim }}>
+            {nombreSector(sectorDe(v.personaId))} · {fmtFecha(v.desde)} al {fmtFecha(v.hasta)} · {dias} {dias === 1 ? "día" : "días"}
+            {v.nota ? ` · ${v.nota}` : ""}
+          </div>
+        </div>
+        {v.desde <= hoyISO && hoyISO <= v.hasta && <Badge color={C.cyan}>En curso</Badge>}
+        {editable && <IconBtn onClick={() => borrar(v)} title="Borrar" danger><Trash2 size={14} /></IconBtn>}
+      </div>
+    );
+  };
+
+  if (cargando) return <div className="py-16 text-center font-mono text-sm" style={{ color: C.dim }}>cargando…</div>;
+
+  return (
+    <div className="fade grid gap-5">
+      <div>
+        <div className="flex items-center gap-2 mb-1">
+          <Plane size={18} color={C.gold} />
+          <h1 className="text-lg font-semibold">Vacaciones</h1>
+        </div>
+        <p className="text-xs" style={{ color: C.dim }}>
+          Cada sector tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas trabajando por día, y las personas marcadas como
+          incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
+        </p>
+      </div>
+
+      {sectoresSinMargen.length > 0 && (
+        <div className="text-xs px-3 py-2 rounded-lg flex items-start gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
+          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+          <span>
+            Con {MIN_TRABAJANDO_POR_SECTOR} personas o menos, en estos sectores nadie puede tomarse vacaciones sin romper el mínimo:{" "}
+            {sectoresSinMargen.map((s) => s.nombre).join(", ")}.
+          </span>
+        </div>
+      )}
+
+      {editable && (
+        <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+          <h2 className="text-sm font-semibold">Cargar vacaciones</h2>
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+            <PersonaCombobox personas={personasFiltradas} value={form.personaId}
+              onChange={(v) => setForm((f) => ({ ...f, personaId: v }))} />
+            <div className="flex gap-2 items-center">
+              <span className="text-xs" style={{ color: C.dim }}>Desde</span>
+              <Input type="date" value={form.desde} onChange={(v) => setForm((f) => ({ ...f, desde: v, hasta: f.hasta || v }))} />
+              <span className="text-xs" style={{ color: C.dim }}>Hasta</span>
+              <Input type="date" value={form.hasta} onChange={(v) => setForm((f) => ({ ...f, hasta: v }))} />
+            </div>
+          </div>
+          <Input value={form.nota} onChange={(v) => setForm((f) => ({ ...f, nota: v }))} placeholder="Nota (opcional)" />
+          {problemas.length > 0 && (
+            <div className="text-xs px-3 py-2 rounded-lg grid gap-1" style={{ background: `${C.rose}15`, border: `1px solid ${C.rose}55`, color: C.rose }}>
+              {problemas.map((p, i) => <div key={i} className="flex items-start gap-1.5"><AlertTriangle size={12} className="shrink-0 mt-0.5" />{p}</div>)}
+            </div>
+          )}
+          {formCompleto && problemas.length === 0 && (
+            <div className="text-xs" style={{ color: C.green }}>✓ Se puede cargar: el sector queda cubierto todos esos días.</div>
+          )}
+          <div>
+            <button type="button" onClick={agregar} disabled={!formCompleto || problemas.length > 0 || guardando}
+              className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+              style={{ background: C.gold, color: C.onGold, opacity: !formCompleto || problemas.length > 0 || guardando ? 0.4 : 1 }}>
+              <Plus size={15} /> {guardando ? "Guardando…" : "Agregar vacaciones"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold flex-1">Calendario</h2>
+          {sectores.length > 0 && (
+            <SelectKV compact value={filtroSectorId} onChange={setFiltroSectorId}
+              options={[{ value: "", label: "Todos los sectores" }, ...sectores.map((s) => ({ value: s.id, label: s.nombre })), { value: "__sin", label: "Sin sector" }]} />
+          )}
+          <IconBtn onClick={() => irMes(-1)} title="Mes anterior"><ChevronLeft size={16} /></IconBtn>
+          <span className="text-sm font-semibold w-32 text-center">{MESES_ES[mes]} {anio}</span>
+          <IconBtn onClick={() => irMes(1)} title="Mes siguiente"><ChevronRight size={16} /></IconBtn>
+        </div>
+        {gruposMes.length === 0 ? (
+          <p className="text-xs py-4 text-center" style={{ color: C.dim }}>Nadie de vacaciones este mes.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="text-xs border-collapse">
+              <thead>
+                <tr>
+                  <th className="sticky left-0 z-10 text-left px-2 py-1 font-medium" style={{ background: C.panel, color: C.dim, minWidth: 170 }}>Persona</th>
+                  {diasMes.map((dia) => {
+                    const d = new Date(dia + "T12:00:00");
+                    return (
+                      <th key={dia} className="px-0.5 py-1 font-mono font-medium text-center" style={{ color: C.dim, minWidth: 24 }}>
+                        <div>{d.getDate()}</div>
+                        <div className="text-[9px] font-normal opacity-70">{DIAS_SEMANA_CORTO[d.getDay()]}</div>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {gruposMes.map((g) => (
+                  <React.Fragment key={g.sectorId || "__sin"}>
+                    <tr>
+                      <td colSpan={diasMes.length + 1} className="px-2 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wide" style={{ color: C.gold }}>
+                        {nombreSector(g.sectorId)}
+                      </td>
+                    </tr>
+                    {g.personaIds.map((pid) => (
+                      <tr key={pid} style={{ borderTop: `1px solid ${C.border}` }}>
+                        <td className="sticky left-0 z-10 px-2 py-1 whitespace-nowrap" style={{ background: C.panel }}>{nombre(pid)}</td>
+                        {diasMes.map((dia) => {
+                          const on = estaDeVacaciones(pid, dia);
+                          return <td key={dia} className="p-0.5"><div className="h-5 rounded" style={{ background: on ? `${C.cyan}55` : "transparent", border: `1px solid ${on ? C.cyan : C.border}40` }} /></td>;
+                        })}
+                      </tr>
+                    ))}
+                    {g.sectorId && (
+                      <tr>
+                        <td className="sticky left-0 z-10 px-2 py-1 whitespace-nowrap text-[10px]" style={{ background: C.panel, color: C.dim }}>Trabajando</td>
+                        {diasMes.map((dia) => {
+                          const n = trabajando(g.sectorId, dia);
+                          const bajo = n < MIN_TRABAJANDO_POR_SECTOR;
+                          return <td key={dia} className="text-center font-mono text-[10px]" style={{ color: bajo ? C.rose : C.dim, fontWeight: bajo ? 700 : 400 }}>{n}</td>;
+                        })}
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="rounded-xl p-4 grid gap-2" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <h2 className="text-sm font-semibold">Próximas y en curso ({vigentes.length})</h2>
+        {vigentes.length === 0
+          ? <p className="text-xs" style={{ color: C.dim }}>No hay vacaciones cargadas.</p>
+          : vigentes.map(filaVacacion)}
+        {pasadas.length > 0 && (
+          <button type="button" onClick={() => setVerPasadas((x) => !x)} className="self-start text-xs underline mt-1" style={{ color: C.dim }}>
+            {verPasadas ? "Ocultar" : "Ver"} pasadas ({pasadas.length})
+          </button>
+        )}
+        {verPasadas && pasadas.map(filaVacacion)}
+      </div>
+
+      <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div>
+          <h2 className="text-sm font-semibold">No pueden irse el mismo día</h2>
+          <p className="text-xs" style={{ color: C.dim }}>Personas que cumplen roles parecidos: el sistema no deja cargar vacaciones que se superpongan entre ellas.</p>
+        </div>
+        {editable && (
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+            <PersonaCombobox personas={activas} value={par.a} onChange={(v) => setPar((p) => ({ ...p, a: v }))} />
+            <span className="text-xs text-center" style={{ color: C.dim }}>y</span>
+            <PersonaCombobox personas={activas.filter((p) => p.id !== par.a)} value={par.b} onChange={(v) => setPar((p) => ({ ...p, b: v }))} />
+            <button type="button" onClick={agregarPar} disabled={!par.a || !par.b}
+              className="text-sm font-medium px-3 py-2 rounded-md flex items-center gap-1.5 shrink-0"
+              style={{ background: C.gold, color: C.onGold, opacity: !par.a || !par.b ? 0.4 : 1 }}>
+              <Plus size={15} /> Agregar
+            </button>
+          </div>
+        )}
+        {incompatibles.length === 0 ? (
+          <p className="text-xs" style={{ color: C.dim }}>No hay restricciones cargadas.</p>
+        ) : (
+          <div className="grid gap-1.5">
+            {incompatibles.map((x) => {
+              const choque = choquePar(x);
+              return (
+                <div key={x.id} className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
+                  <div className="flex-1 min-w-0 text-sm">
+                    {nombre(x.personaA)} <span style={{ color: C.dim }}>↔</span> {nombre(x.personaB)}
+                    {choque.length > 0 && (
+                      <div className="text-[11px] flex items-center gap-1" style={{ color: C.rose }}>
+                        <AlertTriangle size={11} /> Ya coinciden: {agruparTramos(choque).join(", ")}
+                      </div>
+                    )}
+                  </div>
+                  {editable && <IconBtn onClick={() => borrarPar(x)} title="Quitar" danger><Trash2 size={14} /></IconBtn>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
