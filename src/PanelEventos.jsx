@@ -322,6 +322,69 @@ function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores 
   return errores;
 }
 
+/* ---------- Importar planilla de vacaciones: matcheo de nombres escritos distinto ---------- */
+// Sin tildes, sin apodos entre paréntesis, sin puntuación, en mayúscula.
+const normTxt = (s) => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "")
+  .replace(/\([^)]*\)/g, " ").replace(/[^A-Za-z0-9 ]/g, " ").toUpperCase().replace(/\s+/g, " ").trim();
+const tokensNombre = (s) => normTxt(s).split(" ").filter((t) => t.length > 2);
+// true si a y b difieren en a lo sumo una letra (LIONTI/LIONTTI, NADI/NARDI, MYMA/MYMMA).
+const casiIguales = (a, b) => {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, dif = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++dif > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return dif + (a.length - i) + (b.length - j) <= 1;
+};
+// Candidatos del sistema para un nombre de la planilla, mejores primero. Hacen falta al
+// menos 2 palabras en común (en cualquier orden; una puede tener un error de tipeo).
+function candidatosPersona(nombre, personas) {
+  const tq = tokensNombre(nombre);
+  return personas.map((p) => {
+    const tp = tokensNombre(p.nombre);
+    let exactas = 0, aprox = 0;
+    for (const t of tq) {
+      if (tp.includes(t)) exactas++;
+      else if (t.length >= 4 && tp.some((x) => x.length >= 4 && casiIguales(t, x))) aprox++;
+    }
+    return { persona: p, ok: exactas + aprox >= 2, score: exactas + aprox * 0.9 };
+  }).filter((c) => c.ok).sort((a, b) => b.score - a.score).map((c) => c.persona);
+}
+// Sector del sistema que corresponde al texto de la planilla ("Chofer" -> CHOFERES,
+// "Repa" -> REPARACIONES, "Movistar" -> MOVISTAR ARENA). null = sector nuevo.
+function matchSector(texto, sectores) {
+  const n = normTxt(texto);
+  if (!n) return null;
+  return sectores.find((s) => normTxt(s.nombre) === n)
+    || sectores.find((s) => { const m = normTxt(s.nombre); return n.length >= 3 && m.length >= 3 && (m.startsWith(n) || n.startsWith(m)); })
+    || null;
+}
+const fechaDMYaISO = (s) => {
+  const m = (s || "").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : "";
+};
+// Lee la planilla de vacaciones exportada como CSV (Google Sheets: Archivo → Descargar →
+// CSV). Busca la fila de encabezados ("Apellido y Nombre", "Sector", "desde", "hasta").
+function parsearPlanillaVacaciones(texto) {
+  const filas = parseCSV(texto);
+  const idx = filas.findIndex((f) => f.some((c) => /nombre/i.test(c)) && f.some((c) => /desde/i.test(c)));
+  if (idx === -1) return null;
+  const col = (re) => filas[idx].findIndex((c) => re.test((c || "").trim()));
+  const cN = col(/nombre/i), cS = col(/sector/i), cD = col(/desde/i), cH = col(/hasta/i), cO = col(/observ/i);
+  return filas.slice(idx + 1)
+    .filter((f) => (f[cN] || "").trim())
+    .map((f) => ({
+      nombre: f[cN].trim(),
+      sector: cS >= 0 ? (f[cS] || "").trim() : "",
+      desde: cD >= 0 ? fechaDMYaISO(f[cD]) : "",
+      hasta: cH >= 0 ? fechaDMYaISO(f[cH]) : "",
+      nota: cO >= 0 ? (f[cO] || "").trim() : "",
+    }));
+}
+
 const nuevoEvento = () => ({
   id: crypto.randomUUID(),
   fecha: "",
@@ -1323,6 +1386,7 @@ export default function PanelEventos() {
       className="min-h-screen w-full"
     >
       <style>{`
+        html,body{background:${C.bg}}
         *::-webkit-scrollbar{width:10px;height:10px}
         *::-webkit-scrollbar-thumb{background:${C.border};border-radius:6px}
         input,select,textarea{outline:none}
@@ -6012,6 +6076,140 @@ function AsistenciaModulo({ personas, sectores, perms }) {
   );
 }
 
+/* Vista previa de la importación: cada fila de la planilla con la persona del sistema
+   que se detectó (editable) antes de guardar nada. */
+function ImportarVacacionesModal({ filas, personas, sectores, vacaciones, incompatibles, onClose, onListo }) {
+  const [sel, setSel] = useState(() => filas.map((f) => {
+    const c = candidatosPersona(f.nombre, personas);
+    return { personaId: c[0]?.id || "__nueva", candidatos: c };
+  }));
+  const [importando, setImportando] = useState(false);
+  const ordenadas = useMemo(() => [...personas].sort((a, b) => a.nombre.localeCompare(b.nombre)), [personas]);
+  const yaCargada = (pid, f) => vacaciones.some((v) => v.personaId === pid && v.desde === f.desde && v.hasta === f.hasta);
+
+  // Vacaciones que quedarían cargadas (existentes + las de la planilla con persona conocida)
+  // para avisar choques con las reglas; igual se importan, el calendario los marca.
+  const simuladas = [...vacaciones, ...filas.map((f, i) => ({ id: `__imp${i}`, personaId: sel[i].personaId, desde: f.desde, hasta: f.hasta }))
+    .filter((v) => v.desde && v.hasta && v.personaId !== "__nueva" && !yaCargada(v.personaId, v))];
+  const avisos = filas.map((f, i) => {
+    const pid = sel[i].personaId;
+    if (!f.desde || !f.hasta || pid === "__nueva" || yaCargada(pid, f)) return [];
+    return validarVacacion({ id: `__imp${i}`, personaId: pid, desde: f.desde, hasta: f.hasta },
+      { vacaciones: simuladas, personas, incompatibles, sectores });
+  });
+
+  const nuevas = new Set(filas.filter((_, i) => sel[i].personaId === "__nueva").map((f) => normTxt(f.nombre)));
+  const sectoresNuevos = new Set(filas.filter((f, i) => sel[i].personaId === "__nueva" && f.sector && !matchSector(f.sector, sectores)).map((f) => normTxt(f.sector)));
+  const aCargar = filas.filter((f, i) => f.desde && f.hasta && !(sel[i].personaId !== "__nueva" && yaCargada(sel[i].personaId, f))).length;
+  const repetidas = filas.filter((f, i) => f.desde && f.hasta && sel[i].personaId !== "__nueva" && yaCargada(sel[i].personaId, f)).length;
+
+  const importar = async () => {
+    setImportando(true);
+    try {
+      const sectoresActuales = [...sectores];
+      const creadas = {};
+      let nVac = 0;
+      for (let i = 0; i < filas.length; i++) {
+        const f = filas[i];
+        let pid = sel[i].personaId;
+        if (pid === "__nueva") {
+          const key = normTxt(f.nombre);
+          if (!creadas[key]) {
+            let sectorId = "";
+            if (f.sector) {
+              let s = matchSector(f.sector, sectoresActuales);
+              if (!s) { s = await upsertSectorPersonal({ nombre: f.sector.trim().toUpperCase() }); sectoresActuales.push(s); }
+              sectorId = s.id;
+            }
+            const p = await upsertPersona({ nombre: f.nombre.trim().toUpperCase(), sectorId, activo: true });
+            creadas[key] = p.id;
+          }
+          pid = creadas[key];
+        }
+        if (f.desde && f.hasta && !yaCargada(pid, f)) {
+          await upsertVacacion({ personaId: pid, desde: f.desde, hasta: f.hasta, nota: f.nota });
+          nVac++;
+        }
+      }
+      onListo(`Importación lista: ${nVac} vacaciones, ${Object.keys(creadas).length} personas nuevas, ${sectoresActuales.length - sectores.length} sectores nuevos.`);
+    } catch (e) {
+      console.error(e);
+      alert("Error al importar: " + e.message);
+      setImportando(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "#000000b0" }}>
+      <div className="rounded-xl w-full max-w-5xl max-h-[88vh] flex flex-col" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="p-4 flex items-start gap-3" style={{ borderBottom: `1px solid ${C.border}` }}>
+          <div className="flex-1">
+            <h3 className="text-sm font-semibold">Revisar importación de vacaciones</h3>
+            <p className="text-xs mt-0.5" style={{ color: C.dim }}>
+              Revisá a quién del sistema corresponde cada fila. "Crear nueva" da de alta a la persona con el sector de la planilla.
+            </p>
+          </div>
+          <IconBtn onClick={onClose} title="Cerrar"><X size={16} /></IconBtn>
+        </div>
+        <div className="overflow-y-auto p-4 grid gap-1.5">
+          {filas.map((f, i) => {
+            const s = sel[i];
+            const sectorMatch = f.sector ? matchSector(f.sector, sectores) : null;
+            return (
+              <div key={i} className="grid sm:grid-cols-[1.2fr_1.4fr_1fr] gap-2 items-center px-3 py-2 rounded-lg text-xs"
+                style={{ background: C.panel2, border: `1px solid ${avisos[i].length ? C.rose + "55" : C.border}` }}>
+                <div className="min-w-0">
+                  <div className="font-medium text-sm truncate">{f.nombre}</div>
+                  <div style={{ color: C.dim }}>{f.sector || "Sin sector"}</div>
+                </div>
+                <div className="min-w-0">
+                  <select value={s.personaId}
+                    onChange={(e) => setSel((prev) => prev.map((x, j) => j === i ? { ...x, personaId: e.target.value } : x))}
+                    className="w-full text-xs px-2 py-1.5 rounded-md"
+                    style={{ background: C.panel, border: `1px solid ${s.personaId === "__nueva" ? C.gold + "80" : C.border}`, color: C.text, colorScheme: "dark" }}>
+                    <option value="__nueva">➕ Crear nueva persona</option>
+                    {s.candidatos.length > 0 && <optgroup label="Coincidencias">{s.candidatos.map((p) => <option key={p.id} value={p.id}>{p.nombre}</option>)}</optgroup>}
+                    <optgroup label="Todo el personal">{ordenadas.map((p) => <option key={p.id} value={p.id}>{p.nombre}</option>)}</optgroup>
+                  </select>
+                  {s.personaId === "__nueva" && f.sector && (
+                    <div className="mt-0.5" style={{ color: C.gold }}>
+                      Sector: {sectorMatch ? sectorMatch.nombre : `${f.sector.toUpperCase()} (nuevo)`}
+                    </div>
+                  )}
+                  {s.candidatos.length > 1 && s.personaId !== "__nueva" && (
+                    <div className="mt-0.5" style={{ color: C.amber }}>Hay {s.candidatos.length} posibles, revisá</div>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  {f.desde && f.hasta ? (
+                    <div>{fmtFecha(f.desde)} al {fmtFecha(f.hasta)}
+                      {s.personaId !== "__nueva" && yaCargada(s.personaId, f) && <span style={{ color: C.dim }}> · ya cargada</span>}
+                    </div>
+                  ) : <div style={{ color: C.dim }}>Sin fechas (solo alta)</div>}
+                  {avisos[i].map((a, k) => <div key={k} style={{ color: C.rose }}>⚠ {a}</div>)}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="p-4 flex flex-wrap items-center gap-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <span className="text-xs flex-1" style={{ color: C.dim }}>
+            {aCargar} vacaciones a cargar · {nuevas.size} personas nuevas · {sectoresNuevos.size} sectores nuevos
+            {repetidas > 0 && ` · ${repetidas} ya estaban (se saltean)`}
+            {avisos.some((a) => a.length) && " · las marcadas en rojo rompen alguna regla pero se cargan igual"}
+          </span>
+          <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-md" style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>Cancelar</button>
+          <button type="button" onClick={importar} disabled={importando}
+            className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+            style={{ background: C.gold, color: C.onGold, opacity: importando ? 0.5 : 1 }}>
+            <Upload size={14} /> {importando ? "Importando…" : "Importar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ====================== VACACIONES ====================== */
 function VacacionesModulo({ personas, sectores, perms }) {
   const editable = !!perms?.vacacionesEditar;
@@ -6027,6 +6225,13 @@ function VacacionesModulo({ personas, sectores, perms }) {
   const [verPasadas, setVerPasadas] = useState(false);
   const [anio, setAnio] = useState(hoy.getFullYear());
   const [mes, setMes] = useState(hoy.getMonth());
+  const [filasImport, setFilasImport] = useState(null);
+  const fileRef = useRef(null);
+  const leerPlanilla = async (file) => {
+    const filas = parsearPlanillaVacaciones(await file.text());
+    if (!filas || filas.length === 0) { alert('No encontré la fila de encabezados ("Apellido y Nombre", "Sector", "desde", "hasta").'); return; }
+    setFilasImport(filas);
+  };
 
   const cargar = async () => {
     try {
@@ -6150,7 +6355,18 @@ function VacacionesModulo({ personas, sectores, perms }) {
       <div>
         <div className="flex items-center gap-2 mb-1">
           <Plane size={18} color={C.gold} />
-          <h1 className="text-lg font-semibold">Vacaciones</h1>
+          <h1 className="text-lg font-semibold flex-1">Vacaciones</h1>
+          {editable && (
+            <>
+              <button type="button" onClick={() => fileRef.current?.click()}
+                className="text-xs px-3 py-1.5 rounded-md flex items-center gap-1.5"
+                style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>
+                <Upload size={13} /> Importar planilla (CSV)
+              </button>
+              <input ref={fileRef} type="file" accept=".csv" className="hidden"
+                onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) leerPlanilla(file); }} />
+            </>
+          )}
         </div>
         <p className="text-xs" style={{ color: C.dim }}>
           Cada sector tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas trabajando por día, y las personas marcadas como
@@ -6318,6 +6534,13 @@ function VacacionesModulo({ personas, sectores, perms }) {
           </div>
         )}
       </div>
+
+      {filasImport && (
+        <ImportarVacacionesModal filas={filasImport} personas={personas} sectores={sectores}
+          vacaciones={vacaciones} incompatibles={incompatibles}
+          onClose={() => setFilasImport(null)}
+          onListo={async (msg) => { setFilasImport(null); await cargar(); alert(msg); }} />
+      )}
     </div>
   );
 }
@@ -8862,8 +9085,15 @@ function SelectKV({ value, onChange, options, placeholder, compact }) {
 function PersonaCombobox({ personas, value, onChange, placeholder = "Buscar integrante…", error }) {
   const [query, setQuery] = useState("");
   const [abierto, setAbierto] = useState(false);
+  const [haciaArriba, setHaciaArriba] = useState(false);
   const boxRef = useRef(null);
   const seleccionada = personas.find((p) => p.id === value);
+  // Si abajo no entra el desplegable (ej. al pie de la página), lo abre hacia arriba.
+  const abrir = () => {
+    const r = boxRef.current?.getBoundingClientRect();
+    setHaciaArriba(!!r && window.innerHeight - r.bottom < 240 && r.top > 240);
+    setAbierto(true);
+  };
 
   useEffect(() => {
     const onDocClick = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setAbierto(false); };
@@ -8879,14 +9109,14 @@ function PersonaCombobox({ personas, value, onChange, placeholder = "Buscar inte
     <div ref={boxRef} className="relative w-full sm:flex-1 min-w-0">
       <input
         value={abierto ? query : (seleccionada?.nombre || "")}
-        onChange={(e) => { setQuery(e.target.value); setAbierto(true); if (value) onChange(""); }}
-        onFocus={() => { setQuery(""); setAbierto(true); }}
+        onChange={(e) => { setQuery(e.target.value); if (!abierto) abrir(); if (value) onChange(""); }}
+        onFocus={() => { setQuery(""); abrir(); }}
         placeholder={placeholder}
         className="w-full text-sm px-3 py-2 rounded-md"
         style={{ background: C.panel2, border: `1px solid ${error ? C.rose : C.border}`, color: C.text, colorScheme: "dark" }}
       />
       {abierto && (
-        <div className="absolute z-20 left-0 right-0 mt-1 max-h-56 overflow-y-auto rounded-md shadow-lg"
+        <div className={`absolute z-20 left-0 right-0 max-h-56 overflow-y-auto rounded-md shadow-lg ${haciaArriba ? "bottom-full mb-1" : "mt-1"}`}
           style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
           {filtradas.length === 0 ? (
             <div className="text-xs px-3 py-2" style={{ color: C.dim }}>Sin resultados</div>
