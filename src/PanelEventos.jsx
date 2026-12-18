@@ -259,6 +259,9 @@ const filtrarPersonasPorSectorCat = (personas, filtroSectorId, filtroCatId) => {
 /* ---------- Vacaciones: reglas de carga ---------- */
 // Cuántas personas de un mismo sector tienen que quedar trabajando cada día.
 const MIN_TRABAJANDO_POR_SECTOR = 2;
+const VAC_COLOR = "#2DD4BF";
+const FINDE_BG = "#ffffff0a";
+const esFinde = (dia) => { const w = new Date(dia + "T12:00:00").getDay(); return w === 0 || w === 6; };
 const isoLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const diasEntre = (desde, hasta) => {
   const out = [];
@@ -361,6 +364,57 @@ function matchSector(texto, sectores) {
   return sectores.find((s) => normTxt(s.nombre) === n)
     || sectores.find((s) => { const m = normTxt(s.nombre); return n.length >= 3 && m.length >= 3 && (m.startsWith(n) || n.startsWith(m)); })
     || null;
+}
+// Dos fichas son la misma persona si todas las palabras del nombre más corto (mínimo 2)
+// están en el otro, en cualquier orden y con hasta una letra de diferencia:
+// "Camila Brajus" = "BRAJUS CAMILA ANDREA", "AGUSTIN LIONTI" = "AGUSTIN LIONTTI".
+function mismaPersona(a, b) {
+  const ta = tokensNombre(a.nombre), tb = tokensNombre(b.nombre);
+  const [corto, largo] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  if (corto.length < 2) return false;
+  const usados = new Set();
+  return corto.every((t) => {
+    const k = largo.findIndex((x, i) => !usados.has(i) && (x === t || (t.length >= 4 && x.length >= 4 && casiIguales(t, x))));
+    if (k === -1) return false;
+    usados.add(k);
+    return true;
+  });
+}
+// Agrupa fichas duplicadas. "claro" = todas las del grupo son la misma persona entre sí;
+// si no (ej. "David Ozuna" coincide con dos Ozuna distintos) el grupo queda para revisar.
+function gruposDuplicados(personas) {
+  const n = personas.length;
+  const padre = personas.map((_, i) => i);
+  const raiz = (i) => (padre[i] === i ? i : (padre[i] = raiz(padre[i])));
+  const pares = new Set();
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    if (mismaPersona(personas[i], personas[j])) { pares.add(`${i},${j}`); padre[raiz(i)] = raiz(j); }
+  }
+  const grupos = {};
+  personas.forEach((_, i) => { (grupos[raiz(i)] ||= []).push(i); });
+  return Object.values(grupos).filter((g) => g.length > 1).map((g) => ({
+    miembros: g.map((i) => personas[i]),
+    claro: g.every((i) => g.every((j) => i >= j || pares.has(`${i},${j}`))),
+  }));
+}
+// La ficha que queda: la de nombre más completo (más palabras, más largo), y si empatan
+// la que tiene sector/categorías cargadas.
+const fichaPrincipal = (miembros) => [...miembros].sort((a, b) =>
+  tokensNombre(b.nombre).length - tokensNombre(a.nombre).length
+  || b.nombre.length - a.nombre.length
+  || (b.sectorId ? 1 : 0) - (a.sectorId ? 1 : 0)
+  || categoriasDePersona(b).length - categoriasDePersona(a).length)[0];
+// Combina la ficha que queda con los datos que solo tenían las que se borran.
+function combinarFichas(keep, otras) {
+  const unir = (lista) => [...new Set(lista.flatMap((s) => (s || "").split(",").map((x) => x.trim())).filter(Boolean))];
+  return {
+    ...keep,
+    sectorId: keep.sectorId || otras.find((o) => o.sectorId)?.sectorId || "",
+    categoriaId: unir([keep.categoriaId, ...otras.map((o) => o.categoriaId)]).join(","),
+    rolHabitual: unir([keep.rolHabitual, ...otras.map((o) => o.rolHabitual)]).join(", "),
+    telefono: keep.telefono || otras.find((o) => o.telefono)?.telefono || "",
+    email: keep.email || otras.find((o) => o.email)?.email || "",
+  };
 }
 const fechaDMYaISO = (s) => {
   const m = (s || "").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
@@ -1160,6 +1214,61 @@ export default function PanelEventos() {
     }
   };
 
+  // Une fichas duplicadas de una misma persona: todo lo que apunta a las fichas que se
+  // borran (integrantes de eventos Estudios/LED, vacaciones, incompatibles, asistencias)
+  // pasa a la que queda, y recién después se borran. Borrar directo perdería asistencias
+  // y vacaciones (la base las elimina en cascada).
+  // unificaciones: [{ keep: persona ya combinada, dropIds: [ids a borrar] }]
+  const unificarPersonas = async (unificaciones) => {
+    const destino = new Map();
+    unificaciones.forEach((u) => u.dropIds.forEach((id) => destino.set(id, u.keep)));
+    const remap = (integrantes) => (integrantes || []).map((i) => {
+      const k = destino.get(i.personaId);
+      return k ? { ...i, personaId: k.id, nombre: k.nombre } : i;
+    });
+    const toca = (ev) => (ev.integrantes || []).some((i) => destino.has(i.personaId));
+    try {
+      for (const ev of eventos.filter(toca)) await upsertEvento({ ...ev, integrantes: remap(ev.integrantes) });
+      for (const ev of eventosLed.filter(toca)) await upsertEventoLed({ ...ev, integrantes: remap(ev.integrantes) });
+
+      for (const v of (await listVacaciones()).filter((v) => destino.has(v.personaId))) {
+        await upsertVacacion({ ...v, personaId: destino.get(v.personaId).id });
+      }
+
+      const incs = await listIncompatibles();
+      const vistos = new Set();
+      for (const x of incs) {
+        const a = destino.get(x.personaA)?.id || x.personaA;
+        const b = destino.get(x.personaB)?.id || x.personaB;
+        const clave = [a, b].sort().join("|");
+        if (a === b || vistos.has(clave)) { await deleteIncompatible(x.id); continue; }
+        vistos.add(clave);
+        if (a !== x.personaA || b !== x.personaB) await upsertIncompatible({ ...x, personaA: a, personaB: b });
+      }
+
+      // Asistencia es única por persona+fecha: si la que queda ya tiene ese día, gana la suya.
+      const asis = await listAsistenciasRango("1900-01-01", "2999-12-31");
+      const ocupadas = new Set(asis.filter((a) => !destino.has(a.personaId)).map((a) => `${a.personaId}|${a.fecha}`));
+      for (const a of asis.filter((a) => destino.has(a.personaId))) {
+        const keepId = destino.get(a.personaId).id;
+        if (!ocupadas.has(`${keepId}|${a.fecha}`)) {
+          await upsertAsistencia({ personaId: keepId, fecha: a.fecha, estado: a.estado, observacion: a.observacion });
+          ocupadas.add(`${keepId}|${a.fecha}`);
+        }
+        await deleteAsistencia(a.id);
+      }
+
+      for (const u of unificaciones) {
+        await upsertPersona(u.keep);
+        for (const id of u.dropIds) await deletePersona(id);
+      }
+    } catch (e) {
+      console.error(e);
+      alert("Se cortó la unificación: " + e.message + "\nLo hecho hasta acá quedó guardado; volvé a correrla para terminar.");
+    }
+    await Promise.all([recargar(), recargarEventosLed(), recargarPersonas()]);
+  };
+
   const explicarErrorSchema = (e, fallback) => {
     const msg = String(e?.message || e || "");
     const code = e?.code || "";
@@ -1602,6 +1711,7 @@ export default function PanelEventos() {
             onDeleteCategoria={borrarCategoriaPersonal}
             onSaveSector={guardarSectorPersonal}
             onDeleteSector={borrarSectorPersonal}
+            onUnificar={unificarPersonas}
             perms={p}
             eventos={eventos}
           />
@@ -1727,6 +1837,7 @@ export default function PanelEventos() {
             onDeleteCategoria={borrarCategoriaPersonal}
             onSaveSector={guardarSectorPersonal}
             onDeleteSector={borrarSectorPersonal}
+            onUnificar={unificarPersonas}
             perms={p}
             eventos={eventos}
           />
@@ -5134,8 +5245,91 @@ function PersonaEditForm({ f, setF, categorias, sectores, nuevoRol, setNuevoRol,
   );
 }
 
+/* Unificar fichas duplicadas de una misma persona (vista previa + confirmación). */
+function UnificarDuplicadosModal({ grupos, sectores, onClose, onUnificar }) {
+  const [estado, setEstado] = useState(() => grupos.map((g) => {
+    const keep = fichaPrincipal(g.miembros);
+    return { keepId: keep.id, unir: Object.fromEntries(g.miembros.filter((m) => m.id !== keep.id).map((m) => [m.id, g.claro])) };
+  }));
+  const [trabajando, setTrabajando] = useState(false);
+  const nombreSector = (id) => sectores.find((s) => s.id === id)?.nombre || "sin sector";
+  const setKeep = (gi, keepId) => setEstado((prev) => prev.map((e, i) => i !== gi ? e : {
+    keepId, unir: Object.fromEntries(grupos[gi].miembros.filter((m) => m.id !== keepId).map((m) => [m.id, e.unir[m.id] ?? grupos[gi].claro])),
+  }));
+  const toggle = (gi, id) => setEstado((prev) => prev.map((e, i) => i !== gi ? e : { ...e, unir: { ...e.unir, [id]: !e.unir[id] } }));
+
+  const unificaciones = grupos.map((g, gi) => {
+    const e = estado[gi];
+    const keep = g.miembros.find((m) => m.id === e.keepId);
+    const otras = g.miembros.filter((m) => m.id !== e.keepId && e.unir[m.id]);
+    return otras.length ? { keep: combinarFichas(keep, otras), dropIds: otras.map((o) => o.id) } : null;
+  }).filter(Boolean);
+  const totalBorrar = unificaciones.reduce((s, u) => s + u.dropIds.length, 0);
+
+  const confirmar = async () => {
+    if (!unificaciones.length) return;
+    setTrabajando(true);
+    await onUnificar(unificaciones);
+    onClose();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "#000000b0" }}>
+      <div className="rounded-xl w-full max-w-3xl max-h-[88vh] flex flex-col" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="p-4 flex items-start gap-3" style={{ borderBottom: `1px solid ${C.border}` }}>
+          <div className="flex-1">
+            <h3 className="text-sm font-semibold">Unificar personas duplicadas</h3>
+            <p className="text-xs mt-0.5" style={{ color: C.dim }}>
+              Queda la ficha con el nombre completo; sus eventos, asistencias y vacaciones se pasan a esa antes de borrar las otras.
+              Las marcadas "revisar" podrían ser personas distintas: tildalas solo si son la misma.
+            </p>
+          </div>
+          <IconBtn onClick={onClose} title="Cerrar"><X size={16} /></IconBtn>
+        </div>
+        <div className="overflow-y-auto p-4 grid gap-2">
+          {grupos.map((g, gi) => (
+            <div key={gi} className="rounded-lg p-3 grid gap-1.5" style={{ background: C.panel2, border: `1px solid ${g.claro ? C.border : C.amber + "60"}` }}>
+              {!g.claro && <div className="text-[11px] font-semibold" style={{ color: C.amber }}>Revisar: no está claro que sean todos la misma persona</div>}
+              {g.miembros.map((m) => {
+                const esKeep = estado[gi].keepId === m.id;
+                return (
+                  <div key={m.id} className="flex items-center gap-2 text-sm">
+                    <input type="radio" checked={esKeep} onChange={() => setKeep(gi, m.id)} title="Esta ficha queda" />
+                    <span className="flex-1 min-w-0 truncate" style={{ color: esKeep ? C.text : C.dim, fontWeight: esKeep ? 600 : 400 }}>
+                      {m.nombre} <span className="text-[11px] font-normal" style={{ color: C.dim }}>· {nombreSector(m.sectorId)}</span>
+                    </span>
+                    {esKeep ? (
+                      <Badge color={C.green}>Queda</Badge>
+                    ) : (
+                      <label className="flex items-center gap-1 text-xs cursor-pointer" style={{ color: estado[gi].unir[m.id] ? C.rose : C.dim }}>
+                        <input type="checkbox" checked={!!estado[gi].unir[m.id]} onChange={() => toggle(gi, m.id)} />
+                        {estado[gi].unir[m.id] ? "Se une y se borra" : "No tocar"}
+                      </label>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="p-4 flex flex-wrap items-center gap-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <span className="text-xs flex-1" style={{ color: C.dim }}>{totalBorrar} fichas duplicadas se van a unir en {unificaciones.length} personas.</span>
+          <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-md" style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>Cancelar</button>
+          <button type="button" onClick={confirmar} disabled={trabajando || !unificaciones.length}
+            className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+            style={{ background: C.gold, color: C.onGold, opacity: trabajando || !unificaciones.length ? 0.5 : 1 }}>
+            <Check size={14} /> {trabajando ? "Unificando…" : "Unificar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ====================== PERSONAL ====================== */
-function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, perms = {}, eventos = [] }) {
+function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, onUnificar, perms = {}, eventos = [] }) {
+  const [unificando, setUnificando] = useState(false);
+  const duplicados = useMemo(() => gruposDuplicados(personas), [personas]);
   const vacio = { nombre: "", roles: [], categoriaIds: [], sectorId: "", activo: true };
   const [editando, setEditando] = useState(null);
   const [f, setF] = useState(vacio);
@@ -5242,6 +5436,19 @@ function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSav
             </button>
           )}
         </div>
+      )}
+      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicados.length > 0 && (
+        <div className="mb-4 text-xs px-3 py-2 rounded-lg flex items-center gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="flex-1">Hay {duplicados.length} {duplicados.length === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
+          <button onClick={() => setUnificando(true)} className="text-xs font-medium px-3 py-1 rounded-md" style={{ background: C.amber, color: C.onGold }}>
+            Revisar y unificar
+          </button>
+        </div>
+      )}
+      {unificando && (
+        <UnificarDuplicadosModal grupos={duplicados} sectores={sectores}
+          onClose={() => setUnificando(false)} onUnificar={onUnificar} />
       )}
       {tabPersonal === "lista" && editando === null && !(perms.categoriaAgregar || perms.personalAgregar) && (
         <div className="mb-4" />
@@ -6430,17 +6637,26 @@ function VacacionesModulo({ personas, sectores, perms }) {
         {gruposMes.length === 0 ? (
           <p className="text-xs py-4 text-center" style={{ color: C.dim }}>Nadie de vacaciones este mes.</p>
         ) : (
+          <>
           <div className="overflow-x-auto">
-            <table className="text-xs border-collapse">
+            <table className="w-full text-xs border-collapse" style={{ tableLayout: "fixed", minWidth: 190 + diasMes.length * 26 }}>
+              <colgroup>
+                <col style={{ width: 190 }} />
+                {diasMes.map((dia) => <col key={dia} />)}
+              </colgroup>
               <thead>
                 <tr>
-                  <th className="sticky left-0 z-10 text-left px-2 py-1 font-medium" style={{ background: C.panel, color: C.dim, minWidth: 170 }}>Persona</th>
+                  <th className="sticky left-0 z-10" style={{ background: C.panel }} />
                   {diasMes.map((dia) => {
                     const d = new Date(dia + "T12:00:00");
+                    const esHoy = dia === hoyISO;
                     return (
-                      <th key={dia} className="px-0.5 py-1 font-mono font-medium text-center" style={{ color: C.dim, minWidth: 24 }}>
-                        <div>{d.getDate()}</div>
-                        <div className="text-[9px] font-normal opacity-70">{DIAS_SEMANA_CORTO[d.getDay()]}</div>
+                      <th key={dia} className="py-1.5 text-center font-normal" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
+                        <div className="text-[9px] uppercase" style={{ color: esFinde(dia) ? C.amber : C.dim }}>{DIAS_SEMANA_CORTO[d.getDay()]}</div>
+                        <div className="mx-auto mt-0.5 w-5 h-5 grid place-items-center rounded-full font-mono text-[11px]"
+                          style={{ background: esHoy ? C.gold : "transparent", color: esHoy ? C.onGold : C.text, fontWeight: esHoy ? 700 : 500 }}>
+                          {d.getDate()}
+                        </div>
                       </th>
                     );
                   })}
@@ -6450,26 +6666,50 @@ function VacacionesModulo({ personas, sectores, perms }) {
                 {gruposMes.map((g) => (
                   <React.Fragment key={g.sectorId || "__sin"}>
                     <tr>
-                      <td colSpan={diasMes.length + 1} className="px-2 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wide" style={{ color: C.gold }}>
-                        {nombreSector(g.sectorId)}
+                      <td colSpan={diasMes.length + 1} className="pt-4 pb-1.5 px-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: C.gold }}>{nombreSector(g.sectorId)}</span>
+                          {g.sectorId && <span className="text-[10px]" style={{ color: C.dim }}>{activas.filter((p) => p.sectorId === g.sectorId).length} personas</span>}
+                          <div className="flex-1 h-px" style={{ background: C.border }} />
+                        </div>
                       </td>
                     </tr>
                     {g.personaIds.map((pid) => (
-                      <tr key={pid} style={{ borderTop: `1px solid ${C.border}` }}>
-                        <td className="sticky left-0 z-10 px-2 py-1 whitespace-nowrap" style={{ background: C.panel }}>{nombre(pid)}</td>
-                        {diasMes.map((dia) => {
+                      <tr key={pid}>
+                        <td className="sticky left-0 z-10 px-2 py-1 truncate text-[12px]" style={{ background: C.panel }} title={nombre(pid)}>{nombre(pid)}</td>
+                        {diasMes.map((dia, k) => {
                           const on = estaDeVacaciones(pid, dia);
-                          return <td key={dia} className="p-0.5"><div className="h-5 rounded" style={{ background: on ? `${C.cyan}55` : "transparent", border: `1px solid ${on ? C.cyan : C.border}40` }} /></td>;
+                          const antes = on && k > 0 && estaDeVacaciones(pid, diasMes[k - 1]);
+                          const despues = on && k < diasMes.length - 1 && estaDeVacaciones(pid, diasMes[k + 1]);
+                          return (
+                            <td key={dia} className="py-1 px-0" style={{
+                              background: esFinde(dia) ? FINDE_BG : "transparent",
+                              boxShadow: dia === hoyISO ? `inset 1px 0 0 ${C.gold}66, inset -1px 0 0 ${C.gold}66` : undefined,
+                            }}>
+                              {on && <div className="h-4" style={{
+                                background: VAC_COLOR,
+                                marginLeft: antes ? 0 : 2, marginRight: despues ? 0 : 2,
+                                borderRadius: `${antes ? 0 : 6}px ${despues ? 0 : 6}px ${despues ? 0 : 6}px ${antes ? 0 : 6}px`,
+                              }} />}
+                            </td>
+                          );
                         })}
                       </tr>
                     ))}
                     {g.sectorId && (
                       <tr>
-                        <td className="sticky left-0 z-10 px-2 py-1 whitespace-nowrap text-[10px]" style={{ background: C.panel, color: C.dim }}>Trabajando</td>
+                        <td className="sticky left-0 z-10 px-2 py-1 text-[10px]" style={{ background: C.panel, color: C.dim }}>Quedan trabajando</td>
                         {diasMes.map((dia) => {
                           const n = trabajando(g.sectorId, dia);
                           const bajo = n < MIN_TRABAJANDO_POR_SECTOR;
-                          return <td key={dia} className="text-center font-mono text-[10px]" style={{ color: bajo ? C.rose : C.dim, fontWeight: bajo ? 700 : 400 }}>{n}</td>;
+                          return (
+                            <td key={dia} className="py-1 text-center" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
+                              <span className="inline-grid place-items-center rounded font-mono text-[10px]"
+                                style={{ minWidth: 18, height: 18, background: bajo ? C.rose : "transparent", color: bajo ? "#fff" : C.dim, fontWeight: bajo ? 700 : 400 }}>
+                                {n}
+                              </span>
+                            </td>
+                          );
                         })}
                       </tr>
                     )}
@@ -6478,6 +6718,13 @@ function VacacionesModulo({ personas, sectores, perms }) {
               </tbody>
             </table>
           </div>
+          <div className="flex flex-wrap gap-4 text-[11px]" style={{ color: C.dim }}>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-5 h-3 rounded" style={{ background: VAC_COLOR }} /> De vacaciones</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded" style={{ background: C.rose }} /> Menos de {MIN_TRABAJANDO_POR_SECTOR} trabajando</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded" style={{ background: "#ffffff22" }} /> Fin de semana</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded-full" style={{ background: C.gold }} /> Hoy</span>
+          </div>
+          </>
         )}
       </div>
 
