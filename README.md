@@ -70,8 +70,9 @@ Dentro de cada espacio, la navegación es por pestañas en el header:
   trabajando, ni si coincide con alguien marcado como "no pueden irse el mismo
   día" (roles parecidos). Muestra un calendario mensual con cuántos quedan
   trabajando por sector y avisa qué sectores tienen 2 personas o menos (ahí
-  nadie puede irse sin romper el mínimo). Edita quien tiene `vacacionesEditar`
-  (admin, contabilidad, asistencia); el resto lo ve en solo lectura.
+  nadie puede irse sin romper el mínimo). La ven todos los usuarios (también
+  los de LED); por ahora solo admin y el usuario "pablo" pueden cargar, borrar
+  e importar (excepción por usuario en `PanelEventos.jsx`, no por rol).
 - **Clientes**: alta, edición y baja de clientes (las productoras/empresas
   que contratan a Cacodelphia), con cuenta corriente por moneda.
 - **Pendientes**: tres tablas — pagos vencidos, eventos sin facturar y

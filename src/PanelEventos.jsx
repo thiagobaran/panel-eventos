@@ -906,7 +906,12 @@ export default function PanelEventos() {
     setUsuario(null);
   };
 
-  const p = useMemo(() => perms(usuario?.rol), [usuario]);
+  // Vacaciones: las ve todo el mundo, pero por ahora solo admin y el usuario "pablo"
+  // pueden cargar/borrar (excepción por usuario, no por rol: el resto de producción no).
+  const p = useMemo(() => ({
+    ...perms(usuario?.rol),
+    vacacionesEditar: usuario?.rol === "admin" || (usuario?.nombre || "").trim().toLowerCase() === "pablo",
+  }), [usuario]);
 
   /* ---------- datos del panel ---------- */
   const [eventos, setEventos] = useState([]);
@@ -1583,9 +1588,9 @@ export default function PanelEventos() {
             <>
               <Tab active={vista === "personal"} onClick={() => setVista("personal")} icon={<Users size={15} />}>Personal</Tab>
               <Tab active={vista === "asistencia"} onClick={() => setVista("asistencia")} icon={<CalendarCheck size={15} />}>Asistencia</Tab>
-              <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
             </>
           )}
+          <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
           {p.usuarios && (
             <Tab active={vista === "usuarios"} onClick={() => setVista("usuarios")} icon={<UserCog size={15} />}>
               Usuarios
@@ -1698,7 +1703,7 @@ export default function PanelEventos() {
       <main className="px-4 sm:px-6 py-5 max-w-6xl mx-auto">
         {cargando ? (
           <div style={{ color: C.dim }} className="font-mono text-sm py-20 text-center">cargando…</div>
-        ) : p.soloLed && !LED_VISTAS.includes(vista) ? (
+        ) : p.soloLed && !LED_VISTAS.includes(vista) && vista !== "vacaciones" ? (
           <ResumenLed eventosLed={eventosLed} onVer={(id) => { setVerIdLed(id); setVista("detalle-led"); }} />
         ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" && vista !== "vacaciones" ? (
           <Personal
@@ -1843,7 +1848,7 @@ export default function PanelEventos() {
           />
         ) : vista === "asistencia" && !p.soloLed ? (
           <AsistenciaModulo personas={personas} sectores={sectoresPersonal} perms={p} />
-        ) : vista === "vacaciones" && !p.soloLed ? (
+        ) : vista === "vacaciones" ? (
           <VacacionesModulo personas={personas} sectores={sectoresPersonal} perms={p} />
         ) : vista === "clientes" && p.clientes ? (
           <ClientesSection
