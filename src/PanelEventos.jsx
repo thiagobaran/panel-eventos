@@ -5335,6 +5335,9 @@ function UnificarDuplicadosModal({ grupos, sectores, onClose, onUnificar }) {
 function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, onUnificar, perms = {}, eventos = [] }) {
   const [unificando, setUnificando] = useState(false);
   const duplicados = useMemo(() => gruposDuplicados(personas), [personas]);
+  // El aviso solo cuenta los duplicados claros: los dudosos (ej. personas distintas con
+  // nombres parecidos) se ven en el modal pero no insisten si se decidió dejarlos.
+  const duplicadosClaros = duplicados.filter((g) => g.claro).length;
   const vacio = { nombre: "", roles: [], categoriaIds: [], sectorId: "", activo: true };
   const [editando, setEditando] = useState(null);
   const [f, setF] = useState(vacio);
@@ -5442,10 +5445,10 @@ function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSav
           )}
         </div>
       )}
-      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicados.length > 0 && (
+      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicadosClaros > 0 && (
         <div className="mb-4 text-xs px-3 py-2 rounded-lg flex items-center gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
           <AlertTriangle size={14} className="shrink-0" />
-          <span className="flex-1">Hay {duplicados.length} {duplicados.length === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
+          <span className="flex-1">Hay {duplicadosClaros} {duplicadosClaros === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
           <button onClick={() => setUnificando(true)} className="text-xs font-medium px-3 py-1 rounded-md" style={{ background: C.amber, color: C.onGold }}>
             Revisar y unificar
           </button>
