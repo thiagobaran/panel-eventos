@@ -286,7 +286,20 @@ const agruparTramos = (dias) => {
 // Devuelve los motivos por los que no se puede cargar una vacación (vacío = OK):
 // fechas inválidas, superposición con otra vacación de la misma persona, choque con
 // alguien marcado como incompatible, o el sector quedando por debajo del mínimo.
-function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores }) {
+// "Área" = sector + categoría: el mínimo de gente trabajando se controla por cada
+// categoría dentro del sector (ej. Cacodelphia·Cámara y Cacodelphia·Unreal por separado).
+// Quien no tiene categoría cuenta contra el sector entero ("__sector").
+const areasDePersona = (p, categorias) => {
+  const cats = categoriasDePersona(p).filter((c) => categorias.some((x) => x.id === c));
+  return cats.length ? cats : ["__sector"];
+};
+const miembrosArea = (personas, sectorId, area) => personas.filter((p) =>
+  p.sectorId === sectorId && p.activo !== false && (area === "__sector" || categoriasDePersona(p).includes(area)));
+const nombreArea = (sectorId, area, sectores, categorias) => {
+  const s = sectores.find((x) => x.id === sectorId)?.nombre || "Sin sector";
+  return area === "__sector" ? s : `${s} · ${categorias.find((c) => c.id === area)?.nombre || "?"}`;
+};
+function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores, categorias = [] }) {
   if (!nueva.personaId) return ["Elegí una persona."];
   if (!nueva.desde || !nueva.hasta) return ["Completá las fechas desde y hasta."];
   if (nueva.desde > nueva.hasta) return ["La fecha \"desde\" es posterior a \"hasta\"."];
@@ -310,16 +323,17 @@ function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores 
 
   const persona = personas.find((p) => p.id === nueva.personaId);
   if (persona?.sectorId) {
-    const delSector = personas.filter((p) => p.sectorId === persona.sectorId && p.activo !== false);
-    const ids = new Set(delSector.map((p) => p.id));
-    const vacSector = [...otras, nueva].filter((v) => ids.has(v.personaId));
-    const diasCortos = diasEntre(nueva.desde, nueva.hasta).filter((dia) => {
-      const ausentes = new Set(vacSector.filter((v) => v.desde <= dia && dia <= v.hasta).map((v) => v.personaId));
-      return delSector.length - ausentes.size < MIN_TRABAJANDO_POR_SECTOR;
-    });
-    if (diasCortos.length) {
-      const sector = sectores.find((s) => s.id === persona.sectorId)?.nombre || "el sector";
-      errores.push(`${sector} quedaría con menos de ${MIN_TRABAJANDO_POR_SECTOR} personas trabajando: ${agruparTramos(diasCortos).join(", ")}.`);
+    for (const area of areasDePersona(persona, categorias)) {
+      const grupo = miembrosArea(personas, persona.sectorId, area);
+      const ids = new Set(grupo.map((p) => p.id));
+      const vacGrupo = [...otras, nueva].filter((v) => ids.has(v.personaId));
+      const diasCortos = diasEntre(nueva.desde, nueva.hasta).filter((dia) => {
+        const ausentes = new Set(vacGrupo.filter((v) => v.desde <= dia && dia <= v.hasta).map((v) => v.personaId));
+        return grupo.length - ausentes.size < MIN_TRABAJANDO_POR_SECTOR;
+      });
+      if (diasCortos.length) {
+        errores.push(`${nombreArea(persona.sectorId, area, sectores, categorias)} quedaría con menos de ${MIN_TRABAJANDO_POR_SECTOR} trabajando: ${agruparTramos(diasCortos).join(", ")}.`);
+      }
     }
   }
   return errores;
@@ -906,7 +920,17 @@ export default function PanelEventos() {
     setUsuario(null);
   };
 
-  const p = useMemo(() => perms(usuario?.rol), [usuario]);
+  // Vacaciones va por usuario, no por rol: cargan/editan admin y "gabriela"; además
+  // "pablo" puede verlo sin editar. El resto de los usuarios no ve la pestaña.
+  const p = useMemo(() => {
+    const nombreUsr = (usuario?.nombre || "").trim().toLowerCase();
+    const esAdmin = usuario?.rol === "admin";
+    return {
+      ...perms(usuario?.rol),
+      vacacionesEditar: esAdmin || nombreUsr === "gabriela",
+      vacacionesVer: esAdmin || nombreUsr === "gabriela" || nombreUsr === "pablo",
+    };
+  }, [usuario]);
 
   /* ---------- datos del panel ---------- */
   const [eventos, setEventos] = useState([]);
@@ -1583,8 +1607,10 @@ export default function PanelEventos() {
             <>
               <Tab active={vista === "personal"} onClick={() => setVista("personal")} icon={<Users size={15} />}>Personal</Tab>
               <Tab active={vista === "asistencia"} onClick={() => setVista("asistencia")} icon={<CalendarCheck size={15} />}>Asistencia</Tab>
-              <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
             </>
+          )}
+          {p.vacacionesVer && (
+            <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
           )}
           {p.usuarios && (
             <Tab active={vista === "usuarios"} onClick={() => setVista("usuarios")} icon={<UserCog size={15} />}>
@@ -1698,7 +1724,7 @@ export default function PanelEventos() {
       <main className="px-4 sm:px-6 py-5 max-w-6xl mx-auto">
         {cargando ? (
           <div style={{ color: C.dim }} className="font-mono text-sm py-20 text-center">cargando…</div>
-        ) : p.soloLed && !LED_VISTAS.includes(vista) ? (
+        ) : p.soloLed && !LED_VISTAS.includes(vista) && vista !== "vacaciones" ? (
           <ResumenLed eventosLed={eventosLed} onVer={(id) => { setVerIdLed(id); setVista("detalle-led"); }} />
         ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" && vista !== "vacaciones" ? (
           <Personal
@@ -1843,8 +1869,8 @@ export default function PanelEventos() {
           />
         ) : vista === "asistencia" && !p.soloLed ? (
           <AsistenciaModulo personas={personas} sectores={sectoresPersonal} perms={p} />
-        ) : vista === "vacaciones" && !p.soloLed ? (
-          <VacacionesModulo personas={personas} sectores={sectoresPersonal} perms={p} />
+        ) : vista === "vacaciones" && p.vacacionesVer ? (
+          <VacacionesModulo personas={personas} sectores={sectoresPersonal} categorias={categoriasPersonal} perms={p} />
         ) : vista === "clientes" && p.clientes ? (
           <ClientesSection
             clientes={clientes}
@@ -5330,6 +5356,9 @@ function UnificarDuplicadosModal({ grupos, sectores, onClose, onUnificar }) {
 function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, onUnificar, perms = {}, eventos = [] }) {
   const [unificando, setUnificando] = useState(false);
   const duplicados = useMemo(() => gruposDuplicados(personas), [personas]);
+  // El aviso solo cuenta los duplicados claros: los dudosos (ej. personas distintas con
+  // nombres parecidos) se ven en el modal pero no insisten si se decidió dejarlos.
+  const duplicadosClaros = duplicados.filter((g) => g.claro).length;
   const vacio = { nombre: "", roles: [], categoriaIds: [], sectorId: "", activo: true };
   const [editando, setEditando] = useState(null);
   const [f, setF] = useState(vacio);
@@ -5437,10 +5466,10 @@ function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSav
           )}
         </div>
       )}
-      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicados.length > 0 && (
+      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicadosClaros > 0 && (
         <div className="mb-4 text-xs px-3 py-2 rounded-lg flex items-center gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
           <AlertTriangle size={14} className="shrink-0" />
-          <span className="flex-1">Hay {duplicados.length} {duplicados.length === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
+          <span className="flex-1">Hay {duplicadosClaros} {duplicadosClaros === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
           <button onClick={() => setUnificando(true)} className="text-xs font-medium px-3 py-1 rounded-md" style={{ background: C.amber, color: C.onGold }}>
             Revisar y unificar
           </button>
@@ -6285,7 +6314,7 @@ function AsistenciaModulo({ personas, sectores, perms }) {
 
 /* Vista previa de la importación: cada fila de la planilla con la persona del sistema
    que se detectó (editable) antes de guardar nada. */
-function ImportarVacacionesModal({ filas, personas, sectores, vacaciones, incompatibles, onClose, onListo }) {
+function ImportarVacacionesModal({ filas, personas, sectores, categorias = [], vacaciones, incompatibles, onClose, onListo }) {
   const [sel, setSel] = useState(() => filas.map((f) => {
     const c = candidatosPersona(f.nombre, personas);
     return { personaId: c[0]?.id || "__nueva", candidatos: c };
@@ -6302,7 +6331,7 @@ function ImportarVacacionesModal({ filas, personas, sectores, vacaciones, incomp
     const pid = sel[i].personaId;
     if (!f.desde || !f.hasta || pid === "__nueva" || yaCargada(pid, f)) return [];
     return validarVacacion({ id: `__imp${i}`, personaId: pid, desde: f.desde, hasta: f.hasta },
-      { vacaciones: simuladas, personas, incompatibles, sectores });
+      { vacaciones: simuladas, personas, incompatibles, sectores, categorias });
   });
 
   const nuevas = new Set(filas.filter((_, i) => sel[i].personaId === "__nueva").map((f) => normTxt(f.nombre)));
@@ -6418,17 +6447,21 @@ function ImportarVacacionesModal({ filas, personas, sectores, vacaciones, incomp
 }
 
 /* ====================== VACACIONES ====================== */
-function VacacionesModulo({ personas, sectores, perms }) {
+const FORM_VAC_VACIO = { id: "", personaId: "", desde: "", hasta: "", nota: "" };
+function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
   const editable = !!perms?.vacacionesEditar;
   const hoy = new Date();
   const hoyISO = isoLocal(hoy);
   const [vacaciones, setVacaciones] = useState([]);
   const [incompatibles, setIncompatibles] = useState([]);
   const [cargando, setCargando] = useState(true);
-  const [form, setForm] = useState({ personaId: "", desde: "", hasta: "", nota: "" });
+  const [form, setForm] = useState(FORM_VAC_VACIO);
   const [guardando, setGuardando] = useState(false);
   const [par, setPar] = useState({ a: "", b: "" });
   const [filtroSectorId, setFiltroSectorId] = useState("");
+  const [filtroCatId, setFiltroCatId] = useState("");
+  const [busqueda, setBusqueda] = useState("");
+  const formRef = useRef(null);
   const [verPasadas, setVerPasadas] = useState(false);
   const [anio, setAnio] = useState(hoy.getFullYear());
   const [mes, setMes] = useState(hoy.getMonth());
@@ -6462,12 +6495,12 @@ function VacacionesModulo({ personas, sectores, perms }) {
   }, []);
 
   const activas = useMemo(() => personas.filter((p) => p.activo !== false), [personas]);
-  const personasFiltradas = filtrarPersonasPorSectorCat(activas, filtroSectorId, "");
-  const nombre = (id) => personas.find((p) => p.id === id)?.nombre || "?";
-  const sectorDe = (id) => personas.find((p) => p.id === id)?.sectorId || "";
+  const personaPorId = (id) => personas.find((p) => p.id === id);
+  const nombre = (id) => personaPorId(id)?.nombre || "?";
+  const sectorDe = (id) => personaPorId(id)?.sectorId || "";
   const nombreSector = (id) => sectores.find((s) => s.id === id)?.nombre || "Sin sector";
 
-  const ctx = { vacaciones, personas, incompatibles, sectores };
+  const ctx = { vacaciones, personas, incompatibles, sectores, categorias };
   const formCompleto = form.personaId && form.desde && form.hasta;
   const problemas = formCompleto ? validarVacacion(form, ctx) : [];
 
@@ -6475,11 +6508,18 @@ function VacacionesModulo({ personas, sectores, perms }) {
     if (!formCompleto || problemas.length) return;
     setGuardando(true);
     try {
-      await upsertVacacion(form);
-      setForm({ personaId: "", desde: "", hasta: "", nota: "" });
+      const { id, ...resto } = form;
+      await upsertVacacion(id ? form : resto);
+      setForm(FORM_VAC_VACIO);
       await cargar();
     } catch (e) { alert("No se pudo guardar: " + e.message); }
     setGuardando(false);
+  };
+  // Carga una vacación existente en el formulario para corregir persona, fechas o nota.
+  const editar = (v) => {
+    if (!editable) return;
+    setForm({ id: v.id, personaId: v.personaId, desde: v.desde, hasta: v.hasta, nota: v.nota || "" });
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
   const borrar = async (v) => {
     if (!confirm(`¿Borrar las vacaciones de ${nombre(v.personaId)} (${fmtFecha(v.desde)} al ${fmtFecha(v.hasta)})?`)) return;
@@ -6509,28 +6549,49 @@ function VacacionesModulo({ personas, sectores, perms }) {
       .filter((b) => b.personaId === x.personaB && rangosSeSolapan(a, b))
       .flatMap((b) => diasEntre(a.desde > b.desde ? a.desde : b.desde, a.hasta < b.hasta ? a.hasta : b.hasta)));
 
-  // Sectores donde la regla de mínimo hace imposible que alguien se vaya.
-  const sectoresSinMargen = sectores.filter((s) => {
-    const n = activas.filter((p) => p.sectorId === s.id).length;
-    return n > 0 && n <= MIN_TRABAJANDO_POR_SECTOR;
-  });
+  // Áreas (sector + categoría) donde la regla de mínimo hace imposible que alguien se vaya.
+  const areasSinMargen = [...new Set(activas.filter((p) => p.sectorId)
+    .flatMap((p) => areasDePersona(p, categorias).map((a) => `${p.sectorId}|${a}`)))]
+    .map((k) => { const [sid, area] = k.split("|"); return { sid, area, n: miembrosArea(activas, sid, area).length }; })
+    .filter((x) => x.n > 0 && x.n <= MIN_TRABAJANDO_POR_SECTOR)
+    .map((x) => nombreArea(x.sid, x.area, sectores, categorias))
+    .sort();
 
-  const enSector = (v) => !filtroSectorId || (filtroSectorId === "__sin" ? !sectorDe(v.personaId) : sectorDe(v.personaId) === filtroSectorId);
-  const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && enSector(v)).sort((a, b) => a.desde.localeCompare(b.desde));
-  const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && enSector(v)).sort((a, b) => b.desde.localeCompare(a.desde));
+  // Filtros: sector, categoría y nombre (aplican al calendario y a las listas).
+  const pasaFiltro = (v) => {
+    const p = personaPorId(v.personaId);
+    if (!p) return false;
+    if (filtroSectorId && (filtroSectorId === "__sin" ? p.sectorId : p.sectorId !== filtroSectorId)) return false;
+    if (filtroCatId && (filtroCatId === "__sin" ? categoriasDePersona(p).length : !categoriasDePersona(p).includes(filtroCatId))) return false;
+    if (busqueda.trim() && !normTxt(p.nombre).includes(normTxt(busqueda))) return false;
+    return true;
+  };
+  const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && pasaFiltro(v)).sort((a, b) => a.desde.localeCompare(b.desde));
+  const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && pasaFiltro(v)).sort((a, b) => b.desde.localeCompare(a.desde));
 
-  // Grilla del mes: personas con vacaciones en el mes, agrupadas por sector, más una
-  // fila por sector con cuántos quedan trabajando cada día.
+  // Grilla del mes agrupada por área (sector + categoría): quien tiene dos categorías
+  // aparece en las dos, y cada área tiene su fila de cuántos quedan trabajando.
   const diasMes = diasEntre(isoLocal(new Date(anio, mes, 1)), isoLocal(new Date(anio, mes + 1, 0)));
   const mesRango = { desde: diasMes[0], hasta: diasMes[diasMes.length - 1] };
-  const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && enSector(v));
-  const gruposMes = [...new Set(vacMes.map((v) => sectorDe(v.personaId)))].map((sid) => ({
-    sectorId: sid,
-    personaIds: [...new Set(vacMes.filter((v) => sectorDe(v.personaId) === sid).map((v) => v.personaId))]
-      .sort((a, b) => nombre(a).localeCompare(nombre(b))),
-  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)));
-  const estaDeVacaciones = (personaId, dia) => vacaciones.some((v) => v.personaId === personaId && v.desde <= dia && dia <= v.hasta);
-  const trabajando = (sectorId, dia) => activas.filter((p) => p.sectorId === sectorId && !estaDeVacaciones(p.id, dia)).length;
+  const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && pasaFiltro(v));
+  const bloques = {};
+  for (const v of vacMes) {
+    const p = personaPorId(v.personaId);
+    const areas = p.sectorId ? areasDePersona(p, categorias) : ["__sector"];
+    for (const area of areas) {
+      if (filtroCatId && filtroCatId !== "__sin" && area !== filtroCatId) continue;
+      const k = `${p.sectorId || ""}|${area}`;
+      (bloques[k] ||= { sectorId: p.sectorId || "", area, personaIds: new Set() }).personaIds.add(p.id);
+    }
+  }
+  const gruposMes = Object.values(bloques).map((b) => ({
+    ...b,
+    titulo: b.area === "__sector" ? "" : categorias.find((c) => c.id === b.area)?.nombre || "?",
+    personaIds: [...b.personaIds].sort((a, c) => nombre(a).localeCompare(nombre(c))),
+  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)) || a.titulo.localeCompare(b.titulo));
+  const vacacionDe = (personaId, dia) => vacaciones.find((v) => v.personaId === personaId && v.desde <= dia && dia <= v.hasta);
+  const estaDeVacaciones = (personaId, dia) => !!vacacionDe(personaId, dia);
+  const trabajando = (sectorId, area, dia) => miembrosArea(activas, sectorId, area).filter((p) => !estaDeVacaciones(p.id, dia)).length;
   const irMes = (delta) => {
     let m = mes + delta, a = anio;
     if (m < 0) { m = 11; a--; }
@@ -6550,6 +6611,7 @@ function VacacionesModulo({ personas, sectores, perms }) {
           </div>
         </div>
         {v.desde <= hoyISO && hoyISO <= v.hasta && <Badge color={C.cyan}>En curso</Badge>}
+        {editable && <IconBtn onClick={() => editar(v)} title="Editar"><Pencil size={14} /></IconBtn>}
         {editable && <IconBtn onClick={() => borrar(v)} title="Borrar" danger><Trash2 size={14} /></IconBtn>}
       </div>
     );
@@ -6576,26 +6638,26 @@ function VacacionesModulo({ personas, sectores, perms }) {
           )}
         </div>
         <p className="text-xs" style={{ color: C.dim }}>
-          Cada sector tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas trabajando por día, y las personas marcadas como
-          incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
+          Cada área (sector y, si tiene, categoría: ej. Cacodelphia · Cámara) tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas
+          trabajando por día, y las personas marcadas como incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
         </p>
       </div>
 
-      {sectoresSinMargen.length > 0 && (
+      {areasSinMargen.length > 0 && (
         <div className="text-xs px-3 py-2 rounded-lg flex items-start gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
           <AlertTriangle size={14} className="shrink-0 mt-0.5" />
           <span>
-            Con {MIN_TRABAJANDO_POR_SECTOR} personas o menos, en estos sectores nadie puede tomarse vacaciones sin romper el mínimo:{" "}
-            {sectoresSinMargen.map((s) => s.nombre).join(", ")}.
+            Con {MIN_TRABAJANDO_POR_SECTOR} personas o menos, en estas áreas nadie puede tomarse vacaciones sin romper el mínimo:{" "}
+            {areasSinMargen.join(", ")}.
           </span>
         </div>
       )}
 
       {editable && (
-        <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
-          <h2 className="text-sm font-semibold">Cargar vacaciones</h2>
+        <div ref={formRef} className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${form.id ? C.gold + "80" : C.border}` }}>
+          <h2 className="text-sm font-semibold">{form.id ? `Editar vacaciones de ${nombre(form.personaId)}` : "Cargar vacaciones"}</h2>
           <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
-            <PersonaCombobox personas={personasFiltradas} value={form.personaId}
+            <PersonaCombobox personas={activas} value={form.personaId}
               onChange={(v) => setForm((f) => ({ ...f, personaId: v }))} />
             <div className="flex gap-2 items-center">
               <span className="text-xs" style={{ color: C.dim }}>Desde</span>
@@ -6611,14 +6673,21 @@ function VacacionesModulo({ personas, sectores, perms }) {
             </div>
           )}
           {formCompleto && problemas.length === 0 && (
-            <div className="text-xs" style={{ color: C.green }}>✓ Se puede cargar: el sector queda cubierto todos esos días.</div>
+            <div className="text-xs" style={{ color: C.green }}>✓ Se puede cargar: el área queda cubierta todos esos días.</div>
           )}
-          <div>
+          <div className="flex gap-2">
             <button type="button" onClick={agregar} disabled={!formCompleto || problemas.length > 0 || guardando}
               className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
               style={{ background: C.gold, color: C.onGold, opacity: !formCompleto || problemas.length > 0 || guardando ? 0.4 : 1 }}>
-              <Plus size={15} /> {guardando ? "Guardando…" : "Agregar vacaciones"}
+              {form.id ? <Check size={15} /> : <Plus size={15} />}
+              {guardando ? "Guardando…" : form.id ? "Guardar cambios" : "Agregar vacaciones"}
             </button>
+            {form.id && (
+              <button type="button" onClick={() => setForm(FORM_VAC_VACIO)} className="text-sm px-4 py-2 rounded-md"
+                style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>
+                Cancelar edición
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -6626,9 +6695,16 @@ function VacacionesModulo({ personas, sectores, perms }) {
       <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold flex-1">Calendario</h2>
+          <input value={busqueda} onChange={(e) => setBusqueda(e.target.value)} placeholder="Buscar persona…"
+            className="text-sm px-3 py-1.5 rounded-md w-44"
+            style={{ background: C.panel2, border: `1px solid ${busqueda ? C.gold : C.border}`, color: C.text }} />
           {sectores.length > 0 && (
             <SelectKV compact value={filtroSectorId} onChange={setFiltroSectorId}
               options={[{ value: "", label: "Todos los sectores" }, ...sectores.map((s) => ({ value: s.id, label: s.nombre })), { value: "__sin", label: "Sin sector" }]} />
+          )}
+          {categorias.length > 0 && (
+            <SelectKV compact value={filtroCatId} onChange={setFiltroCatId}
+              options={[{ value: "", label: "Todas las categorías" }, ...categorias.map((c) => ({ value: c.id, label: c.nombre })), { value: "__sin", label: "Sin categoría" }]} />
           )}
           <IconBtn onClick={() => irMes(-1)} title="Mes anterior"><ChevronLeft size={16} /></IconBtn>
           <span className="text-sm font-semibold w-32 text-center">{MESES_ES[mes]} {anio}</span>
@@ -6664,12 +6740,13 @@ function VacacionesModulo({ personas, sectores, perms }) {
               </thead>
               <tbody>
                 {gruposMes.map((g) => (
-                  <React.Fragment key={g.sectorId || "__sin"}>
+                  <React.Fragment key={`${g.sectorId}|${g.area}`}>
                     <tr>
                       <td colSpan={diasMes.length + 1} className="pt-4 pb-1.5 px-2">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: C.gold }}>{nombreSector(g.sectorId)}</span>
-                          {g.sectorId && <span className="text-[10px]" style={{ color: C.dim }}>{activas.filter((p) => p.sectorId === g.sectorId).length} personas</span>}
+                          {g.titulo && <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded" style={{ background: `${C.gold}1f`, color: C.text }}>{g.titulo}</span>}
+                          {g.sectorId && <span className="text-[10px]" style={{ color: C.dim }}>{miembrosArea(activas, g.sectorId, g.area).length} personas</span>}
                           <div className="flex-1 h-px" style={{ background: C.border }} />
                         </div>
                       </td>
@@ -6686,11 +6763,13 @@ function VacacionesModulo({ personas, sectores, perms }) {
                               background: esFinde(dia) ? FINDE_BG : "transparent",
                               boxShadow: dia === hoyISO ? `inset 1px 0 0 ${C.gold}66, inset -1px 0 0 ${C.gold}66` : undefined,
                             }}>
-                              {on && <div className="h-4" style={{
-                                background: VAC_COLOR,
-                                marginLeft: antes ? 0 : 2, marginRight: despues ? 0 : 2,
-                                borderRadius: `${antes ? 0 : 6}px ${despues ? 0 : 6}px ${despues ? 0 : 6}px ${antes ? 0 : 6}px`,
-                              }} />}
+                              {on && <div className="h-4" onClick={() => editar(vacacionDe(pid, dia))}
+                                title={editable ? "Editar estas vacaciones" : undefined}
+                                style={{
+                                  background: VAC_COLOR, cursor: editable ? "pointer" : "default",
+                                  marginLeft: antes ? 0 : 2, marginRight: despues ? 0 : 2,
+                                  borderRadius: `${antes ? 0 : 6}px ${despues ? 0 : 6}px ${despues ? 0 : 6}px ${antes ? 0 : 6}px`,
+                                }} />}
                             </td>
                           );
                         })}
@@ -6700,7 +6779,7 @@ function VacacionesModulo({ personas, sectores, perms }) {
                       <tr>
                         <td className="sticky left-0 z-10 px-2 py-1 text-[10px]" style={{ background: C.panel, color: C.dim }}>Quedan trabajando</td>
                         {diasMes.map((dia) => {
-                          const n = trabajando(g.sectorId, dia);
+                          const n = trabajando(g.sectorId, g.area, dia);
                           const bajo = n < MIN_TRABAJANDO_POR_SECTOR;
                           return (
                             <td key={dia} className="py-1 text-center" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
@@ -6783,7 +6862,7 @@ function VacacionesModulo({ personas, sectores, perms }) {
       </div>
 
       {filasImport && (
-        <ImportarVacacionesModal filas={filasImport} personas={personas} sectores={sectores}
+        <ImportarVacacionesModal filas={filasImport} personas={personas} sectores={sectores} categorias={categorias}
           vacaciones={vacaciones} incompatibles={incompatibles}
           onClose={() => setFilasImport(null)}
           onListo={async (msg) => { setFilasImport(null); await cargar(); alert(msg); }} />
