@@ -65,6 +65,13 @@ Dentro de cada espacio, la navegación es por pestañas en el header:
   observación libre por día (ej. en qué tarea o área está). Filtrable por
   sector. Solo quien tiene permiso de editar personal puede marcar; el resto
   la ve en solo lectura.
+- **Vacaciones**: carga de vacaciones por persona (rango desde/hasta). No deja
+  guardar si algún día el sector de esa persona queda con menos de 2 personas
+  trabajando, ni si coincide con alguien marcado como "no pueden irse el mismo
+  día" (roles parecidos). Muestra un calendario mensual con cuántos quedan
+  trabajando por sector y avisa qué sectores tienen 2 personas o menos (ahí
+  nadie puede irse sin romper el mínimo). Edita quien tiene `vacacionesEditar`
+  (admin, contabilidad, asistencia); el resto lo ve en solo lectura.
 - **Clientes**: alta, edición y baja de clientes (las productoras/empresas
   que contratan a Cacodelphia), con cuenta corriente por moneda.
 - **Pendientes**: tres tablas — pagos vencidos, eventos sin facturar y

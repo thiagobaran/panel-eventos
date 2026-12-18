@@ -7,7 +7,7 @@ import {
   Download, Upload, WifiOff, RefreshCw, Paperclip, Receipt, Eye, EyeOff,
   LogOut, KeyRound, UserCog, ShieldCheck, Lock, Bell, CheckCircle,
   BarChart2, ChevronRight, MessageSquare, Send, Printer, Copy, Sparkles,
-  Grid3x3, CalendarCheck,
+  Grid3x3, CalendarCheck, Plane,
 } from "lucide-react";
 import { listEventos, upsertEvento, deleteEvento, subscribeEventos } from "./lib/eventosApi";
 import { listPersonas, upsertPersona, deletePersona, subscribePersonas } from "./lib/personasApi";
@@ -23,6 +23,10 @@ import {
 import {
   listAsistenciasRango, upsertAsistencia, deleteAsistencia, subscribeAsistencias,
 } from "./lib/asistenciasApi";
+import {
+  listVacaciones, upsertVacacion, deleteVacacion, subscribeVacaciones,
+  listIncompatibles, upsertIncompatible, deleteIncompatible, subscribeIncompatibles,
+} from "./lib/vacacionesApi";
 import { subirArchivo, urlArchivo, borrarArchivo } from "./lib/storageApi";
 import { consultarAsistente } from "./lib/asistenteApi";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
@@ -251,6 +255,189 @@ const filtrarPersonasPorSectorCat = (personas, filtroSectorId, filtroCatId) => {
   }
   return out;
 };
+
+/* ---------- Vacaciones: reglas de carga ---------- */
+// Cuántas personas de un mismo sector tienen que quedar trabajando cada día.
+const MIN_TRABAJANDO_POR_SECTOR = 2;
+const VAC_COLOR = "#2DD4BF";
+const FINDE_BG = "#ffffff0a";
+const esFinde = (dia) => { const w = new Date(dia + "T12:00:00").getDay(); return w === 0 || w === 6; };
+const isoLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const diasEntre = (desde, hasta) => {
+  const out = [];
+  const d = new Date(desde + "T12:00:00");
+  const fin = new Date(hasta + "T12:00:00");
+  while (d <= fin) { out.push(isoLocal(d)); d.setDate(d.getDate() + 1); }
+  return out;
+};
+const rangosSeSolapan = (a, b) => a.desde <= b.hasta && b.desde <= a.hasta;
+// ["2026-08-10","2026-08-11","2026-08-14"] -> ["10/08/2026 al 11/08/2026", "14/08/2026"]
+const agruparTramos = (dias) => {
+  const orden = [...new Set(dias)].sort();
+  const tramos = [];
+  for (const dia of orden) {
+    const ult = tramos[tramos.length - 1];
+    const sig = ult && isoLocal(new Date(new Date(ult.hasta + "T12:00:00").getTime() + 86400000));
+    if (ult && sig === dia) ult.hasta = dia;
+    else tramos.push({ desde: dia, hasta: dia });
+  }
+  return tramos.map((t) => t.desde === t.hasta ? fmtFecha(t.desde) : `${fmtFecha(t.desde)} al ${fmtFecha(t.hasta)}`);
+};
+// Devuelve los motivos por los que no se puede cargar una vacación (vacío = OK):
+// fechas inválidas, superposición con otra vacación de la misma persona, choque con
+// alguien marcado como incompatible, o el sector quedando por debajo del mínimo.
+function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores }) {
+  if (!nueva.personaId) return ["Elegí una persona."];
+  if (!nueva.desde || !nueva.hasta) return ["Completá las fechas desde y hasta."];
+  if (nueva.desde > nueva.hasta) return ["La fecha \"desde\" es posterior a \"hasta\"."];
+  const errores = [];
+  const otras = vacaciones.filter((v) => v.id !== nueva.id);
+  const nombre = (id) => personas.find((p) => p.id === id)?.nombre || "?";
+
+  if (otras.some((v) => v.personaId === nueva.personaId && rangosSeSolapan(v, nueva))) {
+    errores.push("Esta persona ya tiene vacaciones cargadas en parte de esas fechas.");
+  }
+
+  const parejas = new Set(incompatibles
+    .filter((x) => x.personaA === nueva.personaId || x.personaB === nueva.personaId)
+    .map((x) => (x.personaA === nueva.personaId ? x.personaB : x.personaA)));
+  for (const otraId of parejas) {
+    const dias = otras
+      .filter((v) => v.personaId === otraId && rangosSeSolapan(v, nueva))
+      .flatMap((v) => diasEntre(v.desde > nueva.desde ? v.desde : nueva.desde, v.hasta < nueva.hasta ? v.hasta : nueva.hasta));
+    if (dias.length) errores.push(`No puede coincidir con ${nombre(otraId)} (roles parecidos): ${agruparTramos(dias).join(", ")}.`);
+  }
+
+  const persona = personas.find((p) => p.id === nueva.personaId);
+  if (persona?.sectorId) {
+    const delSector = personas.filter((p) => p.sectorId === persona.sectorId && p.activo !== false);
+    const ids = new Set(delSector.map((p) => p.id));
+    const vacSector = [...otras, nueva].filter((v) => ids.has(v.personaId));
+    const diasCortos = diasEntre(nueva.desde, nueva.hasta).filter((dia) => {
+      const ausentes = new Set(vacSector.filter((v) => v.desde <= dia && dia <= v.hasta).map((v) => v.personaId));
+      return delSector.length - ausentes.size < MIN_TRABAJANDO_POR_SECTOR;
+    });
+    if (diasCortos.length) {
+      const sector = sectores.find((s) => s.id === persona.sectorId)?.nombre || "el sector";
+      errores.push(`${sector} quedaría con menos de ${MIN_TRABAJANDO_POR_SECTOR} personas trabajando: ${agruparTramos(diasCortos).join(", ")}.`);
+    }
+  }
+  return errores;
+}
+
+/* ---------- Importar planilla de vacaciones: matcheo de nombres escritos distinto ---------- */
+// Sin tildes, sin apodos entre paréntesis, sin puntuación, en mayúscula.
+const normTxt = (s) => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "")
+  .replace(/\([^)]*\)/g, " ").replace(/[^A-Za-z0-9 ]/g, " ").toUpperCase().replace(/\s+/g, " ").trim();
+const tokensNombre = (s) => normTxt(s).split(" ").filter((t) => t.length > 2);
+// true si a y b difieren en a lo sumo una letra (LIONTI/LIONTTI, NADI/NARDI, MYMA/MYMMA).
+const casiIguales = (a, b) => {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, dif = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++dif > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return dif + (a.length - i) + (b.length - j) <= 1;
+};
+// Candidatos del sistema para un nombre de la planilla, mejores primero. Hacen falta al
+// menos 2 palabras en común (en cualquier orden; una puede tener un error de tipeo).
+function candidatosPersona(nombre, personas) {
+  const tq = tokensNombre(nombre);
+  return personas.map((p) => {
+    const tp = tokensNombre(p.nombre);
+    let exactas = 0, aprox = 0;
+    for (const t of tq) {
+      if (tp.includes(t)) exactas++;
+      else if (t.length >= 4 && tp.some((x) => x.length >= 4 && casiIguales(t, x))) aprox++;
+    }
+    return { persona: p, ok: exactas + aprox >= 2, score: exactas + aprox * 0.9 };
+  }).filter((c) => c.ok).sort((a, b) => b.score - a.score).map((c) => c.persona);
+}
+// Sector del sistema que corresponde al texto de la planilla ("Chofer" -> CHOFERES,
+// "Repa" -> REPARACIONES, "Movistar" -> MOVISTAR ARENA). null = sector nuevo.
+function matchSector(texto, sectores) {
+  const n = normTxt(texto);
+  if (!n) return null;
+  return sectores.find((s) => normTxt(s.nombre) === n)
+    || sectores.find((s) => { const m = normTxt(s.nombre); return n.length >= 3 && m.length >= 3 && (m.startsWith(n) || n.startsWith(m)); })
+    || null;
+}
+// Dos fichas son la misma persona si todas las palabras del nombre más corto (mínimo 2)
+// están en el otro, en cualquier orden y con hasta una letra de diferencia:
+// "Camila Brajus" = "BRAJUS CAMILA ANDREA", "AGUSTIN LIONTI" = "AGUSTIN LIONTTI".
+function mismaPersona(a, b) {
+  const ta = tokensNombre(a.nombre), tb = tokensNombre(b.nombre);
+  const [corto, largo] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  if (corto.length < 2) return false;
+  const usados = new Set();
+  return corto.every((t) => {
+    const k = largo.findIndex((x, i) => !usados.has(i) && (x === t || (t.length >= 4 && x.length >= 4 && casiIguales(t, x))));
+    if (k === -1) return false;
+    usados.add(k);
+    return true;
+  });
+}
+// Agrupa fichas duplicadas. "claro" = todas las del grupo son la misma persona entre sí;
+// si no (ej. "David Ozuna" coincide con dos Ozuna distintos) el grupo queda para revisar.
+function gruposDuplicados(personas) {
+  const n = personas.length;
+  const padre = personas.map((_, i) => i);
+  const raiz = (i) => (padre[i] === i ? i : (padre[i] = raiz(padre[i])));
+  const pares = new Set();
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    if (mismaPersona(personas[i], personas[j])) { pares.add(`${i},${j}`); padre[raiz(i)] = raiz(j); }
+  }
+  const grupos = {};
+  personas.forEach((_, i) => { (grupos[raiz(i)] ||= []).push(i); });
+  return Object.values(grupos).filter((g) => g.length > 1).map((g) => ({
+    miembros: g.map((i) => personas[i]),
+    claro: g.every((i) => g.every((j) => i >= j || pares.has(`${i},${j}`))),
+  }));
+}
+// La ficha que queda: la de nombre más completo (más palabras, más largo), y si empatan
+// la que tiene sector/categorías cargadas.
+const fichaPrincipal = (miembros) => [...miembros].sort((a, b) =>
+  tokensNombre(b.nombre).length - tokensNombre(a.nombre).length
+  || b.nombre.length - a.nombre.length
+  || (b.sectorId ? 1 : 0) - (a.sectorId ? 1 : 0)
+  || categoriasDePersona(b).length - categoriasDePersona(a).length)[0];
+// Combina la ficha que queda con los datos que solo tenían las que se borran.
+function combinarFichas(keep, otras) {
+  const unir = (lista) => [...new Set(lista.flatMap((s) => (s || "").split(",").map((x) => x.trim())).filter(Boolean))];
+  return {
+    ...keep,
+    sectorId: keep.sectorId || otras.find((o) => o.sectorId)?.sectorId || "",
+    categoriaId: unir([keep.categoriaId, ...otras.map((o) => o.categoriaId)]).join(","),
+    rolHabitual: unir([keep.rolHabitual, ...otras.map((o) => o.rolHabitual)]).join(", "),
+    telefono: keep.telefono || otras.find((o) => o.telefono)?.telefono || "",
+    email: keep.email || otras.find((o) => o.email)?.email || "",
+  };
+}
+const fechaDMYaISO = (s) => {
+  const m = (s || "").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : "";
+};
+// Lee la planilla de vacaciones exportada como CSV (Google Sheets: Archivo → Descargar →
+// CSV). Busca la fila de encabezados ("Apellido y Nombre", "Sector", "desde", "hasta").
+function parsearPlanillaVacaciones(texto) {
+  const filas = parseCSV(texto);
+  const idx = filas.findIndex((f) => f.some((c) => /nombre/i.test(c)) && f.some((c) => /desde/i.test(c)));
+  if (idx === -1) return null;
+  const col = (re) => filas[idx].findIndex((c) => re.test((c || "").trim()));
+  const cN = col(/nombre/i), cS = col(/sector/i), cD = col(/desde/i), cH = col(/hasta/i), cO = col(/observ/i);
+  return filas.slice(idx + 1)
+    .filter((f) => (f[cN] || "").trim())
+    .map((f) => ({
+      nombre: f[cN].trim(),
+      sector: cS >= 0 ? (f[cS] || "").trim() : "",
+      desde: cD >= 0 ? fechaDMYaISO(f[cD]) : "",
+      hasta: cH >= 0 ? fechaDMYaISO(f[cH]) : "",
+      nota: cO >= 0 ? (f[cO] || "").trim() : "",
+    }));
+}
 
 const nuevoEvento = () => ({
   id: crypto.randomUUID(),
@@ -1027,6 +1214,61 @@ export default function PanelEventos() {
     }
   };
 
+  // Une fichas duplicadas de una misma persona: todo lo que apunta a las fichas que se
+  // borran (integrantes de eventos Estudios/LED, vacaciones, incompatibles, asistencias)
+  // pasa a la que queda, y recién después se borran. Borrar directo perdería asistencias
+  // y vacaciones (la base las elimina en cascada).
+  // unificaciones: [{ keep: persona ya combinada, dropIds: [ids a borrar] }]
+  const unificarPersonas = async (unificaciones) => {
+    const destino = new Map();
+    unificaciones.forEach((u) => u.dropIds.forEach((id) => destino.set(id, u.keep)));
+    const remap = (integrantes) => (integrantes || []).map((i) => {
+      const k = destino.get(i.personaId);
+      return k ? { ...i, personaId: k.id, nombre: k.nombre } : i;
+    });
+    const toca = (ev) => (ev.integrantes || []).some((i) => destino.has(i.personaId));
+    try {
+      for (const ev of eventos.filter(toca)) await upsertEvento({ ...ev, integrantes: remap(ev.integrantes) });
+      for (const ev of eventosLed.filter(toca)) await upsertEventoLed({ ...ev, integrantes: remap(ev.integrantes) });
+
+      for (const v of (await listVacaciones()).filter((v) => destino.has(v.personaId))) {
+        await upsertVacacion({ ...v, personaId: destino.get(v.personaId).id });
+      }
+
+      const incs = await listIncompatibles();
+      const vistos = new Set();
+      for (const x of incs) {
+        const a = destino.get(x.personaA)?.id || x.personaA;
+        const b = destino.get(x.personaB)?.id || x.personaB;
+        const clave = [a, b].sort().join("|");
+        if (a === b || vistos.has(clave)) { await deleteIncompatible(x.id); continue; }
+        vistos.add(clave);
+        if (a !== x.personaA || b !== x.personaB) await upsertIncompatible({ ...x, personaA: a, personaB: b });
+      }
+
+      // Asistencia es única por persona+fecha: si la que queda ya tiene ese día, gana la suya.
+      const asis = await listAsistenciasRango("1900-01-01", "2999-12-31");
+      const ocupadas = new Set(asis.filter((a) => !destino.has(a.personaId)).map((a) => `${a.personaId}|${a.fecha}`));
+      for (const a of asis.filter((a) => destino.has(a.personaId))) {
+        const keepId = destino.get(a.personaId).id;
+        if (!ocupadas.has(`${keepId}|${a.fecha}`)) {
+          await upsertAsistencia({ personaId: keepId, fecha: a.fecha, estado: a.estado, observacion: a.observacion });
+          ocupadas.add(`${keepId}|${a.fecha}`);
+        }
+        await deleteAsistencia(a.id);
+      }
+
+      for (const u of unificaciones) {
+        await upsertPersona(u.keep);
+        for (const id of u.dropIds) await deletePersona(id);
+      }
+    } catch (e) {
+      console.error(e);
+      alert("Se cortó la unificación: " + e.message + "\nLo hecho hasta acá quedó guardado; volvé a correrla para terminar.");
+    }
+    await Promise.all([recargar(), recargarEventosLed(), recargarPersonas()]);
+  };
+
   const explicarErrorSchema = (e, fallback) => {
     const msg = String(e?.message || e || "");
     const code = e?.code || "";
@@ -1253,6 +1495,7 @@ export default function PanelEventos() {
       className="min-h-screen w-full"
     >
       <style>{`
+        html,body{background:${C.bg}}
         *::-webkit-scrollbar{width:10px;height:10px}
         *::-webkit-scrollbar-thumb{background:${C.border};border-radius:6px}
         input,select,textarea{outline:none}
@@ -1340,6 +1583,7 @@ export default function PanelEventos() {
             <>
               <Tab active={vista === "personal"} onClick={() => setVista("personal")} icon={<Users size={15} />}>Personal</Tab>
               <Tab active={vista === "asistencia"} onClick={() => setVista("asistencia")} icon={<CalendarCheck size={15} />}>Asistencia</Tab>
+              <Tab active={vista === "vacaciones"} onClick={() => setVista("vacaciones")} icon={<Plane size={15} />}>Vacaciones</Tab>
             </>
           )}
           {p.usuarios && (
@@ -1456,7 +1700,7 @@ export default function PanelEventos() {
           <div style={{ color: C.dim }} className="font-mono text-sm py-20 text-center">cargando…</div>
         ) : p.soloLed && !LED_VISTAS.includes(vista) ? (
           <ResumenLed eventosLed={eventosLed} onVer={(id) => { setVerIdLed(id); setVista("detalle-led"); }} />
-        ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" ? (
+        ) : p.soloAsistencia && vista !== "personal" && vista !== "asistencia" && vista !== "vacaciones" ? (
           <Personal
             personas={personas}
             categorias={categoriasPersonal}
@@ -1467,6 +1711,7 @@ export default function PanelEventos() {
             onDeleteCategoria={borrarCategoriaPersonal}
             onSaveSector={guardarSectorPersonal}
             onDeleteSector={borrarSectorPersonal}
+            onUnificar={unificarPersonas}
             perms={p}
             eventos={eventos}
           />
@@ -1592,11 +1837,14 @@ export default function PanelEventos() {
             onDeleteCategoria={borrarCategoriaPersonal}
             onSaveSector={guardarSectorPersonal}
             onDeleteSector={borrarSectorPersonal}
+            onUnificar={unificarPersonas}
             perms={p}
             eventos={eventos}
           />
         ) : vista === "asistencia" && !p.soloLed ? (
           <AsistenciaModulo personas={personas} sectores={sectoresPersonal} perms={p} />
+        ) : vista === "vacaciones" && !p.soloLed ? (
+          <VacacionesModulo personas={personas} sectores={sectoresPersonal} perms={p} />
         ) : vista === "clientes" && p.clientes ? (
           <ClientesSection
             clientes={clientes}
@@ -4997,8 +5245,91 @@ function PersonaEditForm({ f, setF, categorias, sectores, nuevoRol, setNuevoRol,
   );
 }
 
+/* Unificar fichas duplicadas de una misma persona (vista previa + confirmación). */
+function UnificarDuplicadosModal({ grupos, sectores, onClose, onUnificar }) {
+  const [estado, setEstado] = useState(() => grupos.map((g) => {
+    const keep = fichaPrincipal(g.miembros);
+    return { keepId: keep.id, unir: Object.fromEntries(g.miembros.filter((m) => m.id !== keep.id).map((m) => [m.id, g.claro])) };
+  }));
+  const [trabajando, setTrabajando] = useState(false);
+  const nombreSector = (id) => sectores.find((s) => s.id === id)?.nombre || "sin sector";
+  const setKeep = (gi, keepId) => setEstado((prev) => prev.map((e, i) => i !== gi ? e : {
+    keepId, unir: Object.fromEntries(grupos[gi].miembros.filter((m) => m.id !== keepId).map((m) => [m.id, e.unir[m.id] ?? grupos[gi].claro])),
+  }));
+  const toggle = (gi, id) => setEstado((prev) => prev.map((e, i) => i !== gi ? e : { ...e, unir: { ...e.unir, [id]: !e.unir[id] } }));
+
+  const unificaciones = grupos.map((g, gi) => {
+    const e = estado[gi];
+    const keep = g.miembros.find((m) => m.id === e.keepId);
+    const otras = g.miembros.filter((m) => m.id !== e.keepId && e.unir[m.id]);
+    return otras.length ? { keep: combinarFichas(keep, otras), dropIds: otras.map((o) => o.id) } : null;
+  }).filter(Boolean);
+  const totalBorrar = unificaciones.reduce((s, u) => s + u.dropIds.length, 0);
+
+  const confirmar = async () => {
+    if (!unificaciones.length) return;
+    setTrabajando(true);
+    await onUnificar(unificaciones);
+    onClose();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "#000000b0" }}>
+      <div className="rounded-xl w-full max-w-3xl max-h-[88vh] flex flex-col" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="p-4 flex items-start gap-3" style={{ borderBottom: `1px solid ${C.border}` }}>
+          <div className="flex-1">
+            <h3 className="text-sm font-semibold">Unificar personas duplicadas</h3>
+            <p className="text-xs mt-0.5" style={{ color: C.dim }}>
+              Queda la ficha con el nombre completo; sus eventos, asistencias y vacaciones se pasan a esa antes de borrar las otras.
+              Las marcadas "revisar" podrían ser personas distintas: tildalas solo si son la misma.
+            </p>
+          </div>
+          <IconBtn onClick={onClose} title="Cerrar"><X size={16} /></IconBtn>
+        </div>
+        <div className="overflow-y-auto p-4 grid gap-2">
+          {grupos.map((g, gi) => (
+            <div key={gi} className="rounded-lg p-3 grid gap-1.5" style={{ background: C.panel2, border: `1px solid ${g.claro ? C.border : C.amber + "60"}` }}>
+              {!g.claro && <div className="text-[11px] font-semibold" style={{ color: C.amber }}>Revisar: no está claro que sean todos la misma persona</div>}
+              {g.miembros.map((m) => {
+                const esKeep = estado[gi].keepId === m.id;
+                return (
+                  <div key={m.id} className="flex items-center gap-2 text-sm">
+                    <input type="radio" checked={esKeep} onChange={() => setKeep(gi, m.id)} title="Esta ficha queda" />
+                    <span className="flex-1 min-w-0 truncate" style={{ color: esKeep ? C.text : C.dim, fontWeight: esKeep ? 600 : 400 }}>
+                      {m.nombre} <span className="text-[11px] font-normal" style={{ color: C.dim }}>· {nombreSector(m.sectorId)}</span>
+                    </span>
+                    {esKeep ? (
+                      <Badge color={C.green}>Queda</Badge>
+                    ) : (
+                      <label className="flex items-center gap-1 text-xs cursor-pointer" style={{ color: estado[gi].unir[m.id] ? C.rose : C.dim }}>
+                        <input type="checkbox" checked={!!estado[gi].unir[m.id]} onChange={() => toggle(gi, m.id)} />
+                        {estado[gi].unir[m.id] ? "Se une y se borra" : "No tocar"}
+                      </label>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="p-4 flex flex-wrap items-center gap-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <span className="text-xs flex-1" style={{ color: C.dim }}>{totalBorrar} fichas duplicadas se van a unir en {unificaciones.length} personas.</span>
+          <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-md" style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>Cancelar</button>
+          <button type="button" onClick={confirmar} disabled={trabajando || !unificaciones.length}
+            className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+            style={{ background: C.gold, color: C.onGold, opacity: trabajando || !unificaciones.length ? 0.5 : 1 }}>
+            <Check size={14} /> {trabajando ? "Unificando…" : "Unificar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ====================== PERSONAL ====================== */
-function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, perms = {}, eventos = [] }) {
+function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSaveCategoria, onDeleteCategoria, onSaveSector, onDeleteSector, onUnificar, perms = {}, eventos = [] }) {
+  const [unificando, setUnificando] = useState(false);
+  const duplicados = useMemo(() => gruposDuplicados(personas), [personas]);
   const vacio = { nombre: "", roles: [], categoriaIds: [], sectorId: "", activo: true };
   const [editando, setEditando] = useState(null);
   const [f, setF] = useState(vacio);
@@ -5105,6 +5436,19 @@ function Personal({ personas, categorias, sectores = [], onSave, onDelete, onSav
             </button>
           )}
         </div>
+      )}
+      {tabPersonal === "lista" && perms.personalBorrar && onUnificar && duplicados.length > 0 && (
+        <div className="mb-4 text-xs px-3 py-2 rounded-lg flex items-center gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="flex-1">Hay {duplicados.length} {duplicados.length === 1 ? "persona cargada" : "personas cargadas"} más de una vez (mismo nombre, o uno más corto).</span>
+          <button onClick={() => setUnificando(true)} className="text-xs font-medium px-3 py-1 rounded-md" style={{ background: C.amber, color: C.onGold }}>
+            Revisar y unificar
+          </button>
+        </div>
+      )}
+      {unificando && (
+        <UnificarDuplicadosModal grupos={duplicados} sectores={sectores}
+          onClose={() => setUnificando(false)} onUnificar={onUnificar} />
       )}
       {tabPersonal === "lista" && editando === null && !(perms.categoriaAgregar || perms.personalAgregar) && (
         <div className="mb-4" />
@@ -5934,6 +6278,515 @@ function AsistenciaModulo({ personas, sectores, perms }) {
             setCelda(null);
           }}
         />
+      )}
+    </div>
+  );
+}
+
+/* Vista previa de la importación: cada fila de la planilla con la persona del sistema
+   que se detectó (editable) antes de guardar nada. */
+function ImportarVacacionesModal({ filas, personas, sectores, vacaciones, incompatibles, onClose, onListo }) {
+  const [sel, setSel] = useState(() => filas.map((f) => {
+    const c = candidatosPersona(f.nombre, personas);
+    return { personaId: c[0]?.id || "__nueva", candidatos: c };
+  }));
+  const [importando, setImportando] = useState(false);
+  const ordenadas = useMemo(() => [...personas].sort((a, b) => a.nombre.localeCompare(b.nombre)), [personas]);
+  const yaCargada = (pid, f) => vacaciones.some((v) => v.personaId === pid && v.desde === f.desde && v.hasta === f.hasta);
+
+  // Vacaciones que quedarían cargadas (existentes + las de la planilla con persona conocida)
+  // para avisar choques con las reglas; igual se importan, el calendario los marca.
+  const simuladas = [...vacaciones, ...filas.map((f, i) => ({ id: `__imp${i}`, personaId: sel[i].personaId, desde: f.desde, hasta: f.hasta }))
+    .filter((v) => v.desde && v.hasta && v.personaId !== "__nueva" && !yaCargada(v.personaId, v))];
+  const avisos = filas.map((f, i) => {
+    const pid = sel[i].personaId;
+    if (!f.desde || !f.hasta || pid === "__nueva" || yaCargada(pid, f)) return [];
+    return validarVacacion({ id: `__imp${i}`, personaId: pid, desde: f.desde, hasta: f.hasta },
+      { vacaciones: simuladas, personas, incompatibles, sectores });
+  });
+
+  const nuevas = new Set(filas.filter((_, i) => sel[i].personaId === "__nueva").map((f) => normTxt(f.nombre)));
+  const sectoresNuevos = new Set(filas.filter((f, i) => sel[i].personaId === "__nueva" && f.sector && !matchSector(f.sector, sectores)).map((f) => normTxt(f.sector)));
+  const aCargar = filas.filter((f, i) => f.desde && f.hasta && !(sel[i].personaId !== "__nueva" && yaCargada(sel[i].personaId, f))).length;
+  const repetidas = filas.filter((f, i) => f.desde && f.hasta && sel[i].personaId !== "__nueva" && yaCargada(sel[i].personaId, f)).length;
+
+  const importar = async () => {
+    setImportando(true);
+    try {
+      const sectoresActuales = [...sectores];
+      const creadas = {};
+      let nVac = 0;
+      for (let i = 0; i < filas.length; i++) {
+        const f = filas[i];
+        let pid = sel[i].personaId;
+        if (pid === "__nueva") {
+          const key = normTxt(f.nombre);
+          if (!creadas[key]) {
+            let sectorId = "";
+            if (f.sector) {
+              let s = matchSector(f.sector, sectoresActuales);
+              if (!s) { s = await upsertSectorPersonal({ nombre: f.sector.trim().toUpperCase() }); sectoresActuales.push(s); }
+              sectorId = s.id;
+            }
+            const p = await upsertPersona({ nombre: f.nombre.trim().toUpperCase(), sectorId, activo: true });
+            creadas[key] = p.id;
+          }
+          pid = creadas[key];
+        }
+        if (f.desde && f.hasta && !yaCargada(pid, f)) {
+          await upsertVacacion({ personaId: pid, desde: f.desde, hasta: f.hasta, nota: f.nota });
+          nVac++;
+        }
+      }
+      onListo(`Importación lista: ${nVac} vacaciones, ${Object.keys(creadas).length} personas nuevas, ${sectoresActuales.length - sectores.length} sectores nuevos.`);
+    } catch (e) {
+      console.error(e);
+      alert("Error al importar: " + e.message);
+      setImportando(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "#000000b0" }}>
+      <div className="rounded-xl w-full max-w-5xl max-h-[88vh] flex flex-col" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="p-4 flex items-start gap-3" style={{ borderBottom: `1px solid ${C.border}` }}>
+          <div className="flex-1">
+            <h3 className="text-sm font-semibold">Revisar importación de vacaciones</h3>
+            <p className="text-xs mt-0.5" style={{ color: C.dim }}>
+              Revisá a quién del sistema corresponde cada fila. "Crear nueva" da de alta a la persona con el sector de la planilla.
+            </p>
+          </div>
+          <IconBtn onClick={onClose} title="Cerrar"><X size={16} /></IconBtn>
+        </div>
+        <div className="overflow-y-auto p-4 grid gap-1.5">
+          {filas.map((f, i) => {
+            const s = sel[i];
+            const sectorMatch = f.sector ? matchSector(f.sector, sectores) : null;
+            return (
+              <div key={i} className="grid sm:grid-cols-[1.2fr_1.4fr_1fr] gap-2 items-center px-3 py-2 rounded-lg text-xs"
+                style={{ background: C.panel2, border: `1px solid ${avisos[i].length ? C.rose + "55" : C.border}` }}>
+                <div className="min-w-0">
+                  <div className="font-medium text-sm truncate">{f.nombre}</div>
+                  <div style={{ color: C.dim }}>{f.sector || "Sin sector"}</div>
+                </div>
+                <div className="min-w-0">
+                  <select value={s.personaId}
+                    onChange={(e) => setSel((prev) => prev.map((x, j) => j === i ? { ...x, personaId: e.target.value } : x))}
+                    className="w-full text-xs px-2 py-1.5 rounded-md"
+                    style={{ background: C.panel, border: `1px solid ${s.personaId === "__nueva" ? C.gold + "80" : C.border}`, color: C.text, colorScheme: "dark" }}>
+                    <option value="__nueva">➕ Crear nueva persona</option>
+                    {s.candidatos.length > 0 && <optgroup label="Coincidencias">{s.candidatos.map((p) => <option key={p.id} value={p.id}>{p.nombre}</option>)}</optgroup>}
+                    <optgroup label="Todo el personal">{ordenadas.map((p) => <option key={p.id} value={p.id}>{p.nombre}</option>)}</optgroup>
+                  </select>
+                  {s.personaId === "__nueva" && f.sector && (
+                    <div className="mt-0.5" style={{ color: C.gold }}>
+                      Sector: {sectorMatch ? sectorMatch.nombre : `${f.sector.toUpperCase()} (nuevo)`}
+                    </div>
+                  )}
+                  {s.candidatos.length > 1 && s.personaId !== "__nueva" && (
+                    <div className="mt-0.5" style={{ color: C.amber }}>Hay {s.candidatos.length} posibles, revisá</div>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  {f.desde && f.hasta ? (
+                    <div>{fmtFecha(f.desde)} al {fmtFecha(f.hasta)}
+                      {s.personaId !== "__nueva" && yaCargada(s.personaId, f) && <span style={{ color: C.dim }}> · ya cargada</span>}
+                    </div>
+                  ) : <div style={{ color: C.dim }}>Sin fechas (solo alta)</div>}
+                  {avisos[i].map((a, k) => <div key={k} style={{ color: C.rose }}>⚠ {a}</div>)}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="p-4 flex flex-wrap items-center gap-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <span className="text-xs flex-1" style={{ color: C.dim }}>
+            {aCargar} vacaciones a cargar · {nuevas.size} personas nuevas · {sectoresNuevos.size} sectores nuevos
+            {repetidas > 0 && ` · ${repetidas} ya estaban (se saltean)`}
+            {avisos.some((a) => a.length) && " · las marcadas en rojo rompen alguna regla pero se cargan igual"}
+          </span>
+          <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-md" style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>Cancelar</button>
+          <button type="button" onClick={importar} disabled={importando}
+            className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+            style={{ background: C.gold, color: C.onGold, opacity: importando ? 0.5 : 1 }}>
+            <Upload size={14} /> {importando ? "Importando…" : "Importar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ====================== VACACIONES ====================== */
+function VacacionesModulo({ personas, sectores, perms }) {
+  const editable = !!perms?.vacacionesEditar;
+  const hoy = new Date();
+  const hoyISO = isoLocal(hoy);
+  const [vacaciones, setVacaciones] = useState([]);
+  const [incompatibles, setIncompatibles] = useState([]);
+  const [cargando, setCargando] = useState(true);
+  const [form, setForm] = useState({ personaId: "", desde: "", hasta: "", nota: "" });
+  const [guardando, setGuardando] = useState(false);
+  const [par, setPar] = useState({ a: "", b: "" });
+  const [filtroSectorId, setFiltroSectorId] = useState("");
+  const [verPasadas, setVerPasadas] = useState(false);
+  const [anio, setAnio] = useState(hoy.getFullYear());
+  const [mes, setMes] = useState(hoy.getMonth());
+  const [filasImport, setFilasImport] = useState(null);
+  const fileRef = useRef(null);
+  const leerPlanilla = async (file) => {
+    const filas = parsearPlanillaVacaciones(await file.text());
+    if (!filas || filas.length === 0) { alert('No encontré la fila de encabezados ("Apellido y Nombre", "Sector", "desde", "hasta").'); return; }
+    setFilasImport(filas);
+  };
+
+  const cargar = async () => {
+    try {
+      const [v, i] = await Promise.all([listVacaciones(), listIncompatibles()]);
+      setVacaciones(v); setIncompatibles(i);
+    } catch (e) { console.error(e); }
+    setCargando(false);
+  };
+  useEffect(() => {
+    const recargar = async () => {
+      try {
+        const [v, i] = await Promise.all([listVacaciones(), listIncompatibles()]);
+        setVacaciones(v); setIncompatibles(i);
+      } catch (e) { console.error(e); }
+      setCargando(false);
+    };
+    (async () => { await recargar(); })();
+    const u1 = subscribeVacaciones(recargar);
+    const u2 = subscribeIncompatibles(recargar);
+    return () => { u1(); u2(); };
+  }, []);
+
+  const activas = useMemo(() => personas.filter((p) => p.activo !== false), [personas]);
+  const personasFiltradas = filtrarPersonasPorSectorCat(activas, filtroSectorId, "");
+  const nombre = (id) => personas.find((p) => p.id === id)?.nombre || "?";
+  const sectorDe = (id) => personas.find((p) => p.id === id)?.sectorId || "";
+  const nombreSector = (id) => sectores.find((s) => s.id === id)?.nombre || "Sin sector";
+
+  const ctx = { vacaciones, personas, incompatibles, sectores };
+  const formCompleto = form.personaId && form.desde && form.hasta;
+  const problemas = formCompleto ? validarVacacion(form, ctx) : [];
+
+  const agregar = async () => {
+    if (!formCompleto || problemas.length) return;
+    setGuardando(true);
+    try {
+      await upsertVacacion(form);
+      setForm({ personaId: "", desde: "", hasta: "", nota: "" });
+      await cargar();
+    } catch (e) { alert("No se pudo guardar: " + e.message); }
+    setGuardando(false);
+  };
+  const borrar = async (v) => {
+    if (!confirm(`¿Borrar las vacaciones de ${nombre(v.personaId)} (${fmtFecha(v.desde)} al ${fmtFecha(v.hasta)})?`)) return;
+    await deleteVacacion(v.id);
+    await cargar();
+  };
+
+  const agregarPar = async () => {
+    if (!par.a || !par.b) return;
+    if (par.a === par.b) { alert("Elegí dos personas distintas."); return; }
+    if (incompatibles.some((x) => (x.personaA === par.a && x.personaB === par.b) || (x.personaA === par.b && x.personaB === par.a))) {
+      alert("Ese par ya está cargado."); return;
+    }
+    await upsertIncompatible({ personaA: par.a, personaB: par.b });
+    setPar({ a: "", b: "" });
+    await cargar();
+  };
+  const borrarPar = async (x) => {
+    if (!confirm(`¿Quitar la restricción entre ${nombre(x.personaA)} y ${nombre(x.personaB)}?`)) return;
+    await deleteIncompatible(x.id);
+    await cargar();
+  };
+  // Días en que un par incompatible ya coincide (cargado antes de la regla).
+  const choquePar = (x) => vacaciones
+    .filter((a) => a.personaId === x.personaA)
+    .flatMap((a) => vacaciones
+      .filter((b) => b.personaId === x.personaB && rangosSeSolapan(a, b))
+      .flatMap((b) => diasEntre(a.desde > b.desde ? a.desde : b.desde, a.hasta < b.hasta ? a.hasta : b.hasta)));
+
+  // Sectores donde la regla de mínimo hace imposible que alguien se vaya.
+  const sectoresSinMargen = sectores.filter((s) => {
+    const n = activas.filter((p) => p.sectorId === s.id).length;
+    return n > 0 && n <= MIN_TRABAJANDO_POR_SECTOR;
+  });
+
+  const enSector = (v) => !filtroSectorId || (filtroSectorId === "__sin" ? !sectorDe(v.personaId) : sectorDe(v.personaId) === filtroSectorId);
+  const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && enSector(v)).sort((a, b) => a.desde.localeCompare(b.desde));
+  const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && enSector(v)).sort((a, b) => b.desde.localeCompare(a.desde));
+
+  // Grilla del mes: personas con vacaciones en el mes, agrupadas por sector, más una
+  // fila por sector con cuántos quedan trabajando cada día.
+  const diasMes = diasEntre(isoLocal(new Date(anio, mes, 1)), isoLocal(new Date(anio, mes + 1, 0)));
+  const mesRango = { desde: diasMes[0], hasta: diasMes[diasMes.length - 1] };
+  const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && enSector(v));
+  const gruposMes = [...new Set(vacMes.map((v) => sectorDe(v.personaId)))].map((sid) => ({
+    sectorId: sid,
+    personaIds: [...new Set(vacMes.filter((v) => sectorDe(v.personaId) === sid).map((v) => v.personaId))]
+      .sort((a, b) => nombre(a).localeCompare(nombre(b))),
+  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)));
+  const estaDeVacaciones = (personaId, dia) => vacaciones.some((v) => v.personaId === personaId && v.desde <= dia && dia <= v.hasta);
+  const trabajando = (sectorId, dia) => activas.filter((p) => p.sectorId === sectorId && !estaDeVacaciones(p.id, dia)).length;
+  const irMes = (delta) => {
+    let m = mes + delta, a = anio;
+    if (m < 0) { m = 11; a--; }
+    if (m > 11) { m = 0; a++; }
+    setMes(m); setAnio(a);
+  };
+
+  const filaVacacion = (v) => {
+    const dias = diasEntre(v.desde, v.hasta).length;
+    return (
+      <div key={v.id} className="flex items-center gap-3 px-3 py-2 rounded-lg" style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
+        <div className="flex-1 min-w-0">
+          <div className="text-sm font-medium truncate">{nombre(v.personaId)}</div>
+          <div className="text-[11px]" style={{ color: C.dim }}>
+            {nombreSector(sectorDe(v.personaId))} · {fmtFecha(v.desde)} al {fmtFecha(v.hasta)} · {dias} {dias === 1 ? "día" : "días"}
+            {v.nota ? ` · ${v.nota}` : ""}
+          </div>
+        </div>
+        {v.desde <= hoyISO && hoyISO <= v.hasta && <Badge color={C.cyan}>En curso</Badge>}
+        {editable && <IconBtn onClick={() => borrar(v)} title="Borrar" danger><Trash2 size={14} /></IconBtn>}
+      </div>
+    );
+  };
+
+  if (cargando) return <div className="py-16 text-center font-mono text-sm" style={{ color: C.dim }}>cargando…</div>;
+
+  return (
+    <div className="fade grid gap-5">
+      <div>
+        <div className="flex items-center gap-2 mb-1">
+          <Plane size={18} color={C.gold} />
+          <h1 className="text-lg font-semibold flex-1">Vacaciones</h1>
+          {editable && (
+            <>
+              <button type="button" onClick={() => fileRef.current?.click()}
+                className="text-xs px-3 py-1.5 rounded-md flex items-center gap-1.5"
+                style={{ background: C.panel2, border: `1px solid ${C.border}`, color: C.dim }}>
+                <Upload size={13} /> Importar planilla (CSV)
+              </button>
+              <input ref={fileRef} type="file" accept=".csv" className="hidden"
+                onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) leerPlanilla(file); }} />
+            </>
+          )}
+        </div>
+        <p className="text-xs" style={{ color: C.dim }}>
+          Cada sector tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas trabajando por día, y las personas marcadas como
+          incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
+        </p>
+      </div>
+
+      {sectoresSinMargen.length > 0 && (
+        <div className="text-xs px-3 py-2 rounded-lg flex items-start gap-2" style={{ background: `${C.amber}14`, border: `1px solid ${C.amber}50`, color: C.amber }}>
+          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+          <span>
+            Con {MIN_TRABAJANDO_POR_SECTOR} personas o menos, en estos sectores nadie puede tomarse vacaciones sin romper el mínimo:{" "}
+            {sectoresSinMargen.map((s) => s.nombre).join(", ")}.
+          </span>
+        </div>
+      )}
+
+      {editable && (
+        <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+          <h2 className="text-sm font-semibold">Cargar vacaciones</h2>
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+            <PersonaCombobox personas={personasFiltradas} value={form.personaId}
+              onChange={(v) => setForm((f) => ({ ...f, personaId: v }))} />
+            <div className="flex gap-2 items-center">
+              <span className="text-xs" style={{ color: C.dim }}>Desde</span>
+              <Input type="date" value={form.desde} onChange={(v) => setForm((f) => ({ ...f, desde: v, hasta: f.hasta || v }))} />
+              <span className="text-xs" style={{ color: C.dim }}>Hasta</span>
+              <Input type="date" value={form.hasta} onChange={(v) => setForm((f) => ({ ...f, hasta: v }))} />
+            </div>
+          </div>
+          <Input value={form.nota} onChange={(v) => setForm((f) => ({ ...f, nota: v }))} placeholder="Nota (opcional)" />
+          {problemas.length > 0 && (
+            <div className="text-xs px-3 py-2 rounded-lg grid gap-1" style={{ background: `${C.rose}15`, border: `1px solid ${C.rose}55`, color: C.rose }}>
+              {problemas.map((p, i) => <div key={i} className="flex items-start gap-1.5"><AlertTriangle size={12} className="shrink-0 mt-0.5" />{p}</div>)}
+            </div>
+          )}
+          {formCompleto && problemas.length === 0 && (
+            <div className="text-xs" style={{ color: C.green }}>✓ Se puede cargar: el sector queda cubierto todos esos días.</div>
+          )}
+          <div>
+            <button type="button" onClick={agregar} disabled={!formCompleto || problemas.length > 0 || guardando}
+              className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
+              style={{ background: C.gold, color: C.onGold, opacity: !formCompleto || problemas.length > 0 || guardando ? 0.4 : 1 }}>
+              <Plus size={15} /> {guardando ? "Guardando…" : "Agregar vacaciones"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold flex-1">Calendario</h2>
+          {sectores.length > 0 && (
+            <SelectKV compact value={filtroSectorId} onChange={setFiltroSectorId}
+              options={[{ value: "", label: "Todos los sectores" }, ...sectores.map((s) => ({ value: s.id, label: s.nombre })), { value: "__sin", label: "Sin sector" }]} />
+          )}
+          <IconBtn onClick={() => irMes(-1)} title="Mes anterior"><ChevronLeft size={16} /></IconBtn>
+          <span className="text-sm font-semibold w-32 text-center">{MESES_ES[mes]} {anio}</span>
+          <IconBtn onClick={() => irMes(1)} title="Mes siguiente"><ChevronRight size={16} /></IconBtn>
+        </div>
+        {gruposMes.length === 0 ? (
+          <p className="text-xs py-4 text-center" style={{ color: C.dim }}>Nadie de vacaciones este mes.</p>
+        ) : (
+          <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse" style={{ tableLayout: "fixed", minWidth: 190 + diasMes.length * 26 }}>
+              <colgroup>
+                <col style={{ width: 190 }} />
+                {diasMes.map((dia) => <col key={dia} />)}
+              </colgroup>
+              <thead>
+                <tr>
+                  <th className="sticky left-0 z-10" style={{ background: C.panel }} />
+                  {diasMes.map((dia) => {
+                    const d = new Date(dia + "T12:00:00");
+                    const esHoy = dia === hoyISO;
+                    return (
+                      <th key={dia} className="py-1.5 text-center font-normal" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
+                        <div className="text-[9px] uppercase" style={{ color: esFinde(dia) ? C.amber : C.dim }}>{DIAS_SEMANA_CORTO[d.getDay()]}</div>
+                        <div className="mx-auto mt-0.5 w-5 h-5 grid place-items-center rounded-full font-mono text-[11px]"
+                          style={{ background: esHoy ? C.gold : "transparent", color: esHoy ? C.onGold : C.text, fontWeight: esHoy ? 700 : 500 }}>
+                          {d.getDate()}
+                        </div>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {gruposMes.map((g) => (
+                  <React.Fragment key={g.sectorId || "__sin"}>
+                    <tr>
+                      <td colSpan={diasMes.length + 1} className="pt-4 pb-1.5 px-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: C.gold }}>{nombreSector(g.sectorId)}</span>
+                          {g.sectorId && <span className="text-[10px]" style={{ color: C.dim }}>{activas.filter((p) => p.sectorId === g.sectorId).length} personas</span>}
+                          <div className="flex-1 h-px" style={{ background: C.border }} />
+                        </div>
+                      </td>
+                    </tr>
+                    {g.personaIds.map((pid) => (
+                      <tr key={pid}>
+                        <td className="sticky left-0 z-10 px-2 py-1 truncate text-[12px]" style={{ background: C.panel }} title={nombre(pid)}>{nombre(pid)}</td>
+                        {diasMes.map((dia, k) => {
+                          const on = estaDeVacaciones(pid, dia);
+                          const antes = on && k > 0 && estaDeVacaciones(pid, diasMes[k - 1]);
+                          const despues = on && k < diasMes.length - 1 && estaDeVacaciones(pid, diasMes[k + 1]);
+                          return (
+                            <td key={dia} className="py-1 px-0" style={{
+                              background: esFinde(dia) ? FINDE_BG : "transparent",
+                              boxShadow: dia === hoyISO ? `inset 1px 0 0 ${C.gold}66, inset -1px 0 0 ${C.gold}66` : undefined,
+                            }}>
+                              {on && <div className="h-4" style={{
+                                background: VAC_COLOR,
+                                marginLeft: antes ? 0 : 2, marginRight: despues ? 0 : 2,
+                                borderRadius: `${antes ? 0 : 6}px ${despues ? 0 : 6}px ${despues ? 0 : 6}px ${antes ? 0 : 6}px`,
+                              }} />}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                    {g.sectorId && (
+                      <tr>
+                        <td className="sticky left-0 z-10 px-2 py-1 text-[10px]" style={{ background: C.panel, color: C.dim }}>Quedan trabajando</td>
+                        {diasMes.map((dia) => {
+                          const n = trabajando(g.sectorId, dia);
+                          const bajo = n < MIN_TRABAJANDO_POR_SECTOR;
+                          return (
+                            <td key={dia} className="py-1 text-center" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
+                              <span className="inline-grid place-items-center rounded font-mono text-[10px]"
+                                style={{ minWidth: 18, height: 18, background: bajo ? C.rose : "transparent", color: bajo ? "#fff" : C.dim, fontWeight: bajo ? 700 : 400 }}>
+                                {n}
+                              </span>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap gap-4 text-[11px]" style={{ color: C.dim }}>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-5 h-3 rounded" style={{ background: VAC_COLOR }} /> De vacaciones</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded" style={{ background: C.rose }} /> Menos de {MIN_TRABAJANDO_POR_SECTOR} trabajando</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded" style={{ background: "#ffffff22" }} /> Fin de semana</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-3.5 rounded-full" style={{ background: C.gold }} /> Hoy</span>
+          </div>
+          </>
+        )}
+      </div>
+
+      <div className="rounded-xl p-4 grid gap-2" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <h2 className="text-sm font-semibold">Próximas y en curso ({vigentes.length})</h2>
+        {vigentes.length === 0
+          ? <p className="text-xs" style={{ color: C.dim }}>No hay vacaciones cargadas.</p>
+          : vigentes.map(filaVacacion)}
+        {pasadas.length > 0 && (
+          <button type="button" onClick={() => setVerPasadas((x) => !x)} className="self-start text-xs underline mt-1" style={{ color: C.dim }}>
+            {verPasadas ? "Ocultar" : "Ver"} pasadas ({pasadas.length})
+          </button>
+        )}
+        {verPasadas && pasadas.map(filaVacacion)}
+      </div>
+
+      <div className="rounded-xl p-4 grid gap-3" style={{ background: C.panel, border: `1px solid ${C.border}` }}>
+        <div>
+          <h2 className="text-sm font-semibold">No pueden irse el mismo día</h2>
+          <p className="text-xs" style={{ color: C.dim }}>Personas que cumplen roles parecidos: el sistema no deja cargar vacaciones que se superpongan entre ellas.</p>
+        </div>
+        {editable && (
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+            <PersonaCombobox personas={activas} value={par.a} onChange={(v) => setPar((p) => ({ ...p, a: v }))} />
+            <span className="text-xs text-center" style={{ color: C.dim }}>y</span>
+            <PersonaCombobox personas={activas.filter((p) => p.id !== par.a)} value={par.b} onChange={(v) => setPar((p) => ({ ...p, b: v }))} />
+            <button type="button" onClick={agregarPar} disabled={!par.a || !par.b}
+              className="text-sm font-medium px-3 py-2 rounded-md flex items-center gap-1.5 shrink-0"
+              style={{ background: C.gold, color: C.onGold, opacity: !par.a || !par.b ? 0.4 : 1 }}>
+              <Plus size={15} /> Agregar
+            </button>
+          </div>
+        )}
+        {incompatibles.length === 0 ? (
+          <p className="text-xs" style={{ color: C.dim }}>No hay restricciones cargadas.</p>
+        ) : (
+          <div className="grid gap-1.5">
+            {incompatibles.map((x) => {
+              const choque = choquePar(x);
+              return (
+                <div key={x.id} className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
+                  <div className="flex-1 min-w-0 text-sm">
+                    {nombre(x.personaA)} <span style={{ color: C.dim }}>↔</span> {nombre(x.personaB)}
+                    {choque.length > 0 && (
+                      <div className="text-[11px] flex items-center gap-1" style={{ color: C.rose }}>
+                        <AlertTriangle size={11} /> Ya coinciden: {agruparTramos(choque).join(", ")}
+                      </div>
+                    )}
+                  </div>
+                  {editable && <IconBtn onClick={() => borrarPar(x)} title="Quitar" danger><Trash2 size={14} /></IconBtn>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {filasImport && (
+        <ImportarVacacionesModal filas={filasImport} personas={personas} sectores={sectores}
+          vacaciones={vacaciones} incompatibles={incompatibles}
+          onClose={() => setFilasImport(null)}
+          onListo={async (msg) => { setFilasImport(null); await cargar(); alert(msg); }} />
       )}
     </div>
   );
@@ -8479,8 +9332,15 @@ function SelectKV({ value, onChange, options, placeholder, compact }) {
 function PersonaCombobox({ personas, value, onChange, placeholder = "Buscar integrante…", error }) {
   const [query, setQuery] = useState("");
   const [abierto, setAbierto] = useState(false);
+  const [haciaArriba, setHaciaArriba] = useState(false);
   const boxRef = useRef(null);
   const seleccionada = personas.find((p) => p.id === value);
+  // Si abajo no entra el desplegable (ej. al pie de la página), lo abre hacia arriba.
+  const abrir = () => {
+    const r = boxRef.current?.getBoundingClientRect();
+    setHaciaArriba(!!r && window.innerHeight - r.bottom < 240 && r.top > 240);
+    setAbierto(true);
+  };
 
   useEffect(() => {
     const onDocClick = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setAbierto(false); };
@@ -8496,14 +9356,14 @@ function PersonaCombobox({ personas, value, onChange, placeholder = "Buscar inte
     <div ref={boxRef} className="relative w-full sm:flex-1 min-w-0">
       <input
         value={abierto ? query : (seleccionada?.nombre || "")}
-        onChange={(e) => { setQuery(e.target.value); setAbierto(true); if (value) onChange(""); }}
-        onFocus={() => { setQuery(""); setAbierto(true); }}
+        onChange={(e) => { setQuery(e.target.value); if (!abierto) abrir(); if (value) onChange(""); }}
+        onFocus={() => { setQuery(""); abrir(); }}
         placeholder={placeholder}
         className="w-full text-sm px-3 py-2 rounded-md"
         style={{ background: C.panel2, border: `1px solid ${error ? C.rose : C.border}`, color: C.text, colorScheme: "dark" }}
       />
       {abierto && (
-        <div className="absolute z-20 left-0 right-0 mt-1 max-h-56 overflow-y-auto rounded-md shadow-lg"
+        <div className={`absolute z-20 left-0 right-0 max-h-56 overflow-y-auto rounded-md shadow-lg ${haciaArriba ? "bottom-full mb-1" : "mt-1"}`}
           style={{ background: C.panel2, border: `1px solid ${C.border}` }}>
           {filtradas.length === 0 ? (
             <div className="text-xs px-3 py-2" style={{ color: C.dim }}>Sin resultados</div>

@@ -239,6 +239,59 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------
+-- Vacaciones del personal (rango de fechas por persona) y pares de personas
+-- que no pueden estar de vacaciones el mismo día (roles parecidos).
+-- La regla de "mínimo 2 trabajando por sector" se valida en la app.
+-- ---------------------------------------------------------------------
+create table if not exists public.vacaciones (
+  id uuid primary key default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  persona_id uuid not null references public.personas(id) on delete cascade,
+  desde date not null,
+  hasta date not null,
+  nota text
+);
+alter table public.vacaciones enable row level security;
+drop policy if exists "Acceso interno completo" on public.vacaciones;
+create policy "Acceso interno completo"
+  on public.vacaciones
+  for all
+  using (true)
+  with check (true);
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'vacaciones'
+  ) then
+    alter publication supabase_realtime add table public.vacaciones;
+  end if;
+end $$;
+
+create table if not exists public.vacaciones_incompatibles (
+  id uuid primary key default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  persona_a uuid not null references public.personas(id) on delete cascade,
+  persona_b uuid not null references public.personas(id) on delete cascade
+);
+alter table public.vacaciones_incompatibles enable row level security;
+drop policy if exists "Acceso interno completo" on public.vacaciones_incompatibles;
+create policy "Acceso interno completo"
+  on public.vacaciones_incompatibles
+  for all
+  using (true)
+  with check (true);
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'vacaciones_incompatibles'
+  ) then
+    alter publication supabase_realtime add table public.vacaciones_incompatibles;
+  end if;
+end $$;
+
+-- ---------------------------------------------------------------------
 -- Clientes (productoras que contratan a la empresa)
 -- ---------------------------------------------------------------------
 -- Cada evento puede asociarse a un cliente. Al elegirlo en el evento se
