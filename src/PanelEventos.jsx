@@ -6558,14 +6558,14 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
     .sort();
 
   // Filtros: sector, categoría y nombre (aplican al calendario y a las listas).
-  const pasaFiltro = (v) => {
-    const p = personaPorId(v.personaId);
+  const pasaFiltroPersona = (p) => {
     if (!p) return false;
     if (filtroSectorId && (filtroSectorId === "__sin" ? p.sectorId : p.sectorId !== filtroSectorId)) return false;
     if (filtroCatId && (filtroCatId === "__sin" ? categoriasDePersona(p).length : !categoriasDePersona(p).includes(filtroCatId))) return false;
     if (busqueda.trim() && !normTxt(p.nombre).includes(normTxt(busqueda))) return false;
     return true;
   };
+  const pasaFiltro = (v) => pasaFiltroPersona(personaPorId(v.personaId));
   const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && pasaFiltro(v)).sort((a, b) => a.desde.localeCompare(b.desde));
   const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && pasaFiltro(v)).sort((a, b) => b.desde.localeCompare(a.desde));
 
@@ -6573,10 +6573,12 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
   // sus categorías) y cada área del sector tiene su propia fila de cuántos quedan trabajando.
   const diasMes = diasEntre(isoLocal(new Date(anio, mes, 1)), isoLocal(new Date(anio, mes + 1, 0)));
   const mesRango = { desde: diasMes[0], hasta: diasMes[diasMes.length - 1] };
-  const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && pasaFiltro(v));
+  // Entran todas las personas activas con sector (aunque no se tomen vacaciones este mes)
+  // para ver quiénes quedan trabajando; sin sector, solo si tienen vacaciones en el mes.
+  const conVacMes = new Set(vacaciones.filter((v) => rangosSeSolapan(v, mesRango)).map((v) => v.personaId));
   const porSector = {};
-  for (const v of vacMes) {
-    const p = personaPorId(v.personaId);
+  for (const p of activas) {
+    if (!pasaFiltroPersona(p) || (!p.sectorId && !conVacMes.has(p.id))) continue;
     const areas = p.sectorId ? areasDePersona(p, categorias) : ["__sector"];
     for (const area of areas) {
       if (filtroCatId && filtroCatId !== "__sin" && area !== filtroCatId) continue;
@@ -6713,7 +6715,7 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
           <IconBtn onClick={() => irMes(1)} title="Mes siguiente"><ChevronRight size={16} /></IconBtn>
         </div>
         {gruposMes.length === 0 ? (
-          <p className="text-xs py-4 text-center" style={{ color: C.dim }}>Nadie de vacaciones este mes.</p>
+          <p className="text-xs py-4 text-center" style={{ color: C.dim }}>No hay personas para mostrar con estos filtros.</p>
         ) : (
           <>
           <div className="overflow-x-auto">
