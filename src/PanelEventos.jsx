@@ -6569,26 +6569,28 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
   const vigentes = vacaciones.filter((v) => v.hasta >= hoyISO && pasaFiltro(v)).sort((a, b) => a.desde.localeCompare(b.desde));
   const pasadas = vacaciones.filter((v) => v.hasta < hoyISO && pasaFiltro(v)).sort((a, b) => b.desde.localeCompare(a.desde));
 
-  // Grilla del mes agrupada por área (sector + categoría): quien tiene dos categorías
-  // aparece en las dos, y cada área tiene su fila de cuántos quedan trabajando.
+  // Grilla del mes agrupada por sector: cada persona aparece UNA sola vez (con chips de
+  // sus categorías) y cada área del sector tiene su propia fila de cuántos quedan trabajando.
   const diasMes = diasEntre(isoLocal(new Date(anio, mes, 1)), isoLocal(new Date(anio, mes + 1, 0)));
   const mesRango = { desde: diasMes[0], hasta: diasMes[diasMes.length - 1] };
   const vacMes = vacaciones.filter((v) => rangosSeSolapan(v, mesRango) && pasaFiltro(v));
-  const bloques = {};
+  const porSector = {};
   for (const v of vacMes) {
     const p = personaPorId(v.personaId);
     const areas = p.sectorId ? areasDePersona(p, categorias) : ["__sector"];
     for (const area of areas) {
       if (filtroCatId && filtroCatId !== "__sin" && area !== filtroCatId) continue;
-      const k = `${p.sectorId || ""}|${area}`;
-      (bloques[k] ||= { sectorId: p.sectorId || "", area, personaIds: new Set() }).personaIds.add(p.id);
+      const g = (porSector[p.sectorId || ""] ||= { sectorId: p.sectorId || "", personaIds: new Set(), areas: new Set() });
+      g.personaIds.add(p.id);
+      g.areas.add(area);
     }
   }
-  const gruposMes = Object.values(bloques).map((b) => ({
-    ...b,
-    titulo: b.area === "__sector" ? "" : categorias.find((c) => c.id === b.area)?.nombre || "?",
-    personaIds: [...b.personaIds].sort((a, c) => nombre(a).localeCompare(nombre(c))),
-  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)) || a.titulo.localeCompare(b.titulo));
+  const tituloArea = (area) => area === "__sector" ? "" : categorias.find((c) => c.id === area)?.nombre || "?";
+  const gruposMes = Object.values(porSector).map((g) => ({
+    sectorId: g.sectorId,
+    personaIds: [...g.personaIds].sort((a, c) => nombre(a).localeCompare(nombre(c))),
+    areas: [...g.areas].sort((a, c) => tituloArea(a).localeCompare(tituloArea(c))),
+  })).sort((a, b) => nombreSector(a.sectorId).localeCompare(nombreSector(b.sectorId)));
   const vacacionDe = (personaId, dia) => vacaciones.find((v) => v.personaId === personaId && v.desde <= dia && dia <= v.hasta);
   const estaDeVacaciones = (personaId, dia) => !!vacacionDe(personaId, dia);
   const trabajando = (sectorId, area, dia) => miembrosArea(activas, sectorId, area).filter((p) => !estaDeVacaciones(p.id, dia)).length;
@@ -6715,9 +6717,9 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
         ) : (
           <>
           <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse" style={{ tableLayout: "fixed", minWidth: 190 + diasMes.length * 26 }}>
+            <table className="w-full text-xs border-collapse" style={{ tableLayout: "fixed", minWidth: 250 + diasMes.length * 26 }}>
               <colgroup>
-                <col style={{ width: 190 }} />
+                <col style={{ width: 250 }} />
                 {diasMes.map((dia) => <col key={dia} />)}
               </colgroup>
               <thead>
@@ -6740,20 +6742,25 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
               </thead>
               <tbody>
                 {gruposMes.map((g) => (
-                  <React.Fragment key={`${g.sectorId}|${g.area}`}>
+                  <React.Fragment key={g.sectorId}>
                     <tr>
                       <td colSpan={diasMes.length + 1} className="pt-4 pb-1.5 px-2">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: C.gold }}>{nombreSector(g.sectorId)}</span>
-                          {g.titulo && <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded" style={{ background: `${C.gold}1f`, color: C.text }}>{g.titulo}</span>}
-                          {g.sectorId && <span className="text-[10px]" style={{ color: C.dim }}>{miembrosArea(activas, g.sectorId, g.area).length} personas</span>}
                           <div className="flex-1 h-px" style={{ background: C.border }} />
                         </div>
                       </td>
                     </tr>
                     {g.personaIds.map((pid) => (
                       <tr key={pid}>
-                        <td className="sticky left-0 z-10 px-2 py-1 truncate text-[12px]" style={{ background: C.panel }} title={nombre(pid)}>{nombre(pid)}</td>
+                        <td className="sticky left-0 z-10 px-2 py-1 text-[12px]" style={{ background: C.panel }} title={nombre(pid)}>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">{nombre(pid)}</span>
+                            {categoriasDePersona(personaPorId(pid)).filter((c) => categorias.some((x) => x.id === c)).map((c) => (
+                              <span key={c} className="shrink-0 text-[9px] px-1 rounded" style={{ background: `${C.gold}1f`, color: C.dim }}>{tituloArea(c)}</span>
+                            ))}
+                          </div>
+                        </td>
                         {diasMes.map((dia, k) => {
                           const on = estaDeVacaciones(pid, dia);
                           const antes = on && k > 0 && estaDeVacaciones(pid, diasMes[k - 1]);
@@ -6775,11 +6782,13 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
                         })}
                       </tr>
                     ))}
-                    {g.sectorId && (
-                      <tr>
-                        <td className="sticky left-0 z-10 px-2 py-1 text-[10px]" style={{ background: C.panel, color: C.dim }}>Quedan trabajando</td>
+                    {g.sectorId && g.areas.map((area) => (
+                      <tr key={area}>
+                        <td className="sticky left-0 z-10 px-2 py-1 text-[10px] truncate" style={{ background: C.panel, color: C.dim }}>
+                          {area === "__sector" ? "Quedan trabajando" : `Quedan en ${tituloArea(area)}`} (de {miembrosArea(activas, g.sectorId, area).length})
+                        </td>
                         {diasMes.map((dia) => {
-                          const n = trabajando(g.sectorId, g.area, dia);
+                          const n = trabajando(g.sectorId, area, dia);
                           const bajo = n < MIN_TRABAJANDO_POR_SECTOR;
                           return (
                             <td key={dia} className="py-1 text-center" style={{ background: esFinde(dia) ? FINDE_BG : "transparent" }}>
@@ -6791,7 +6800,7 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
                           );
                         })}
                       </tr>
-                    )}
+                    ))}
                   </React.Fragment>
                 ))}
               </tbody>
