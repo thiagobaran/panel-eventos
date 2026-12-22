@@ -921,14 +921,14 @@ export default function PanelEventos() {
   };
 
   // Vacaciones va por usuario, no por rol: cargan/editan admin y "gabriela"; además
-  // "pablo" puede verlo sin editar. El resto de los usuarios no ve la pestaña.
+  // "pablo" y el rol espectador pueden verlo sin editar. El resto no ve la pestaña.
   const p = useMemo(() => {
     const nombreUsr = (usuario?.nombre || "").trim().toLowerCase();
     const esAdmin = usuario?.rol === "admin";
     return {
       ...perms(usuario?.rol),
       vacacionesEditar: esAdmin || nombreUsr === "gabriela",
-      vacacionesVer: esAdmin || nombreUsr === "gabriela" || nombreUsr === "pablo",
+      vacacionesVer: esAdmin || nombreUsr === "gabriela" || nombreUsr === "pablo" || usuario?.rol === "espectador",
     };
   }, [usuario]);
 
@@ -965,13 +965,13 @@ export default function PanelEventos() {
   useEffect(() => {
     if (!usuario) return;
     (async () => {
-      const soloLed = usuario.rol === "led";
-      const soloAsist = usuario.rol === "asistencia";
+      const soloLed = !!p.soloLed;
+      const soloAsist = !!p.soloAsistencia;
       setWorkspace(soloLed ? "led" : "estudios");
       setVista(soloLed ? "home-led" : soloAsist ? "personal" : "home");
       setEditId(null); setVerId(null); setEditIdLed(null); setVerIdLed(null);
     })();
-  }, [usuario]);
+  }, [usuario, p]);
 
   const recargar = useCallback(async () => {
     try {

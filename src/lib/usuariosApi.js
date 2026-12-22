@@ -215,7 +215,7 @@ export const ROLES = [
   { value: "admin",         label: "Admin",         desc: "Acceso total + gestión de usuarios" },
   { value: "contabilidad",  label: "Contabilidad",  desc: "Todo salvo crear eventos, personal y categorías" },
   { value: "produccion",    label: "Producción",    desc: "Crea y edita eventos, incluida la facturación" },
-  { value: "espectador",    label: "Espectador",    desc: "Solo visualización, sin permisos de edición" },
+  { value: "espectador",    label: "Espectador",    desc: "Ve todos los apartados (salvo Usuarios), sin editar nada" },
   { value: "led",           label: "LED",           desc: "Solo el módulo de equipos LED (venta y alquiler)" },
   { value: "asistencia",    label: "Asistencia",    desc: "Solo los módulos de Personal y Asistencia" },
 ];
@@ -314,14 +314,14 @@ export function perms(rol) {
     default:
       return {
         eventoCrear: false, eventoEditar: false, eventoBorrar: false,
-        eventoConfirmar: false, eventoFacturar: false, facturacionEditar: false, archivos: false,
+        eventoConfirmar: false, eventoFacturar: false, facturacionEditar: false, archivos: false, archivosVer: true,
         personalAgregar: false, personalEditar: false, personalBorrar: false,
         categoriaAgregar: false, categoriaEditar: false, categoriaBorrar: false,
-        clientes: false, clienteCrear: false, clienteBorrar: false,
+        clientes: true, clienteCrear: false, clienteBorrar: false,
         importarExportar: false,
         liberarPersona: false,
         usuarios: false,
-        ledVer: false, ledEditar: false,
+        ledVer: true, ledEditar: false,
         verLed: true,
         eventoLedCrear: false, eventoLedEditar: false, eventoLedBorrar: false,
         eventoLedConfirmar: false, eventoLedFacturar: false, facturacionLedEditar: false,

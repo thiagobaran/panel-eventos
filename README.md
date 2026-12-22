@@ -73,7 +73,7 @@ Dentro de cada espacio, la navegación es por pestañas en el header:
   trabajando, filtrable por sector, categoría y nombre; tocar una barra abre la
   vacación para editarla. Importa la planilla de Google Sheets (CSV) detectando
   nombres escritos distinto. Acceso por usuario (no por rol, en `PanelEventos.jsx`):
-  editan admin y "gabriela"; "pablo" la ve sin editar; el resto no ve la pestaña.
+  editan admin y "gabriela"; "pablo" y el rol espectador la ven sin editar; el resto no ve la pestaña.
 - **Clientes**: alta, edición y baja de clientes (las productoras/empresas
   que contratan a Cacodelphia), con cuenta corriente por moneda.
 - **Pendientes**: tres tablas — pagos vencidos, eventos sin facturar y
@@ -240,8 +240,8 @@ Roles y permisos (gestionables en **Usuarios**, visible solo para admin):
   — eso sigue siendo exclusivo de administración/contabilidad. No tiene
   ningún acceso al espacio LED (ni siquiera de solo lectura): no le
   aparece el selector.
-- **espectador**: solo lectura, incluido el espacio LED (que ve en solo
-  lectura, con el selector disponible).
+- **espectador**: ve todos los apartados (Estudios y LED, Clientes, Catálogo,
+  Personal, Asistencia y Vacaciones) en solo lectura. No ve Usuarios.
 - **led**: caso especial — solo ve y edita el **espacio LED completo**
   (Resumen/Eventos/Clientes/Pendientes/Catálogo); ninguna otra pantalla de
   la app (Estudios, Personal, Clientes de Estudios, etc.) le aparece, ni
