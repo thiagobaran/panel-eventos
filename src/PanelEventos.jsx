@@ -921,23 +921,14 @@ export default function PanelEventos() {
   };
 
   // Vacaciones va por usuario, no por rol: cargan/editan admin y "gabriela"; además
-  // "pablo" y "prueba" pueden verlo sin editar. El resto de los usuarios no ve la pestaña.
-  // "prueba" ve todos los apartados (salvo Usuarios) en solo lectura, sea cual sea su rol.
+  // "pablo" y el rol espectador pueden verlo sin editar. El resto no ve la pestaña.
   const p = useMemo(() => {
     const nombreUsr = (usuario?.nombre || "").trim().toLowerCase();
     const esAdmin = usuario?.rol === "admin";
-    if (nombreUsr === "prueba" && !esAdmin) {
-      return {
-        ...perms("espectador"),
-        clientes: true, clientesLed: true, ledVer: true,
-        archivosVer: true, archivosLedVer: true, verLed: true,
-        vacacionesVer: true, vacacionesEditar: false,
-      };
-    }
     return {
       ...perms(usuario?.rol),
       vacacionesEditar: esAdmin || nombreUsr === "gabriela",
-      vacacionesVer: esAdmin || nombreUsr === "gabriela" || nombreUsr === "pablo",
+      vacacionesVer: esAdmin || nombreUsr === "gabriela" || nombreUsr === "pablo" || usuario?.rol === "espectador",
     };
   }, [usuario]);
 
