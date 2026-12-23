@@ -299,7 +299,7 @@ const nombreArea = (sectorId, area, sectores, categorias) => {
   const s = sectores.find((x) => x.id === sectorId)?.nombre || "Sin sector";
   return area === "__sector" ? s : `${s} · ${categorias.find((c) => c.id === area)?.nombre || "?"}`;
 };
-function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores, categorias = [] }) {
+function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores, categorias = [] }, { minimo = true } = {}) {
   if (!nueva.personaId) return ["Elegí una persona."];
   if (!nueva.desde || !nueva.hasta) return ["Completá las fechas desde y hasta."];
   if (nueva.desde > nueva.hasta) return ["La fecha \"desde\" es posterior a \"hasta\"."];
@@ -321,6 +321,14 @@ function validarVacacion(nueva, { vacaciones, personas, incompatibles, sectores,
     if (dias.length) errores.push(`No puede coincidir con ${nombre(otraId)} (roles parecidos): ${agruparTramos(dias).join(", ")}.`);
   }
 
+  return minimo ? [...errores, ...avisosMinimoArea(nueva, { vacaciones, personas, sectores, categorias })] : errores;
+}
+
+// Regla del mínimo por área: es un aviso que se puede confirmar igual (hay áreas que
+// sí o sí quedan cortas cuando alguien se va).
+function avisosMinimoArea(nueva, { vacaciones, personas, sectores, categorias = [] }) {
+  const errores = [];
+  const otras = vacaciones.filter((v) => v.id !== nueva.id);
   const persona = personas.find((p) => p.id === nueva.personaId);
   if (persona?.sectorId) {
     for (const area of areasDePersona(persona, categorias)) {
@@ -6502,10 +6510,16 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
 
   const ctx = { vacaciones, personas, incompatibles, sectores, categorias };
   const formCompleto = form.personaId && form.desde && form.hasta;
-  const problemas = formCompleto ? validarVacacion(form, ctx) : [];
+  const problemas = formCompleto ? validarVacacion(form, ctx, { minimo: false }) : [];
+  const avisosMin = formCompleto && !problemas.length ? avisosMinimoArea(form, ctx) : [];
+  // "Confirmar igualmente" vale solo para estos datos exactos del formulario.
+  const claveForm = `${form.id}|${form.personaId}|${form.desde}|${form.hasta}`;
+  const [forzadoPara, setForzadoPara] = useState("");
+  const forzado = forzadoPara === claveForm;
+  const bloqueado = !formCompleto || problemas.length > 0 || (avisosMin.length > 0 && !forzado);
 
   const agregar = async () => {
-    if (!formCompleto || problemas.length) return;
+    if (bloqueado) return;
     setGuardando(true);
     try {
       const { id, ...resto } = form;
@@ -6643,7 +6657,7 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
         </div>
         <p className="text-xs" style={{ color: C.dim }}>
           Cada área (sector y, si tiene, categoría: ej. Cacodelphia · Cámara) tiene que quedar con al menos {MIN_TRABAJANDO_POR_SECTOR} personas
-          trabajando por día, y las personas marcadas como incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
+          trabajando por día (si no se puede, se confirma igualmente), y las personas marcadas como incompatibles no pueden irse el mismo día. {!editable && "Tenés acceso de solo lectura."}
         </p>
       </div>
 
@@ -6676,13 +6690,23 @@ function VacacionesModulo({ personas, sectores, categorias = [], perms }) {
               {problemas.map((p, i) => <div key={i} className="flex items-start gap-1.5"><AlertTriangle size={12} className="shrink-0 mt-0.5" />{p}</div>)}
             </div>
           )}
-          {formCompleto && problemas.length === 0 && (
+          {avisosMin.length > 0 && (
+            <div className="text-xs px-3 py-2 rounded-lg grid gap-1.5" style={{ background: `${C.amber}15`, border: `1px solid ${C.amber}55`, color: C.amber }}>
+              {avisosMin.map((p, i) => <div key={i} className="flex items-start gap-1.5"><AlertTriangle size={12} className="shrink-0 mt-0.5" />{p}</div>)}
+              <label className="flex items-center gap-2 mt-1 cursor-pointer select-none" style={{ color: C.text }}>
+                <input type="checkbox" checked={forzado} onChange={(e) => setForzadoPara(e.target.checked ? claveForm : "")}
+                  style={{ accentColor: C.amber }} />
+                Confirmar igualmente (el área queda corta esos días)
+              </label>
+            </div>
+          )}
+          {formCompleto && problemas.length === 0 && avisosMin.length === 0 && (
             <div className="text-xs" style={{ color: C.green }}>✓ Se puede cargar: el área queda cubierta todos esos días.</div>
           )}
           <div className="flex gap-2">
-            <button type="button" onClick={agregar} disabled={!formCompleto || problemas.length > 0 || guardando}
+            <button type="button" onClick={agregar} disabled={bloqueado || guardando}
               className="text-sm font-medium px-4 py-2 rounded-md flex items-center gap-1.5"
-              style={{ background: C.gold, color: C.onGold, opacity: !formCompleto || problemas.length > 0 || guardando ? 0.4 : 1 }}>
+              style={{ background: C.gold, color: C.onGold, opacity: bloqueado || guardando ? 0.4 : 1 }}>
               {form.id ? <Check size={15} /> : <Plus size={15} />}
               {guardando ? "Guardando…" : form.id ? "Guardar cambios" : "Agregar vacaciones"}
             </button>
